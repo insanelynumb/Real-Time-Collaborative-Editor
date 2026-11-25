@@ -1,0 +1,38 @@
+version: 2
+
+# Weekly update PRs. Groups keep related packages together so they are bumped (and
+# tested) as one unit, which matters for the Yjs/Hocuspocus family: server and
+# provider must always run the same version.
+updates:
+  - package-ecosystem: uv
+    directory: /apps/api
+    schedule:
+      interval: weekly
+    groups:
+      django:
+        patterns: ["django", "django-*"]
+
+  - package-ecosystem: npm # also covers the pnpm workspace and lockfile
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      collab-stack:
+        patterns: ["@hocuspocus/*", "yjs", "y-*", "@tiptap/*"]
+      tooling:
+        patterns: ["eslint*", "@eslint/*", "typescript-eslint", "typescript", "vitest", "vite", "@vitejs/*"]
+
+  - package-ecosystem: docker
+    directories: ["/apps/api", "/apps/sync"]
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

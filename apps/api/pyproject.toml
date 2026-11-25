@@ -1,0 +1,72 @@
+[project]
+name = "collab-api"
+version = "0.1.0"
+description = "Control-plane API for the real-time collaborative editor (accounts, documents, sharing, tickets)."
+requires-python = ">=3.13"
+dependencies = [
+    "django>=5.2,<5.3",
+    "django-environ>=0.14",
+    "psycopg[binary]>=3.3",
+    "whitenoise>=6.12",
+    "uvicorn[standard]>=0.54",
+    # Legacy realtime stack. Removed in Phase 1 when sync moves to the Node/Yjs service.
+    "channels>=4.3,<5",
+    "channels-redis>=4.3",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17",
+    "mypy>=2.4",
+    "django-stubs[compatible-mypy]>=6.1",
+    "pytest>=9.2",
+    "pytest-django>=4.14",
+    "pytest-asyncio>=1.5",
+    # channels.testing imports daphne at import time; it is not used to serve anything.
+    "daphne>=4.2",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+# `documents` is the legacy Quill/Channels app. It is deleted in Phase 1, so it is not reformatted.
+extend-exclude = ["documents"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "DJ", "S", "C4", "SIM", "RUF", "T20", "PT"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+plugins = ["mypy_django_plugin.main"]
+
+[[tool.mypy.overrides]]
+module = ["documents.*", "channels.*", "channels_redis.*", "environ.*"]
+ignore_missing_imports = true
+ignore_errors = true
+
+[[tool.mypy.overrides]]
+# Fixture/test signatures are verbose to annotate and gain nothing from it.
+module = ["tests.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+
+[tool.django-stubs]
+django_settings_module = "config.settings"
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    # Same dev-only warning as in settings.py; tests may run with DJANGO_DEBUG=false.
+    "ignore:No directory at:UserWarning",
+]

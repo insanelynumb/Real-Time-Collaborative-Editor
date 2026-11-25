@@ -1,0 +1,6 @@
+packages:
+  - apps/sync
+  - apps/web
+  - packages/*
+allowBuilds:
+  esbuild: true

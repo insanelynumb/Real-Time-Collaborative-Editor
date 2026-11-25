@@ -1,0 +1,34 @@
+# --- Secrets & local environment -------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- Local-only data (legacy SQLite DB kept for the Phase 1 data migration) --
+.local/
+
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.sqlite3
+apps/api/staticfiles/
+
+# --- Node --------------------------------------------------------------------
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.vite/
+.eslintcache
+
+# --- Editors & OS ------------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp

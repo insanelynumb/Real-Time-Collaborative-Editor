@@ -1,0 +1,36 @@
+# Architecture Decision Records
+
+An ADR is a short note that records **one significant decision**: the situation that forced it, what was chosen, what was rejected, and what we now have to live with. They exist so that in a year nobody has to guess *why* the system looks the way it does.
+
+Rules of the road:
+
+- One decision per file, numbered in the order made. Never rewrite history: if a decision changes, add a new ADR that supersedes the old one and update the old one's status.
+- Keep them short. If it needs pages, it belongs in [architecture.md](../architecture.md).
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-yjs-crdt-for-document-sync.md) | Use Yjs (a CRDT) for document synchronisation | Accepted |
+| [0002](0002-tiptap-prosemirror-editor.md) | Use Tiptap on ProseMirror as the editor, replacing Quill | Accepted |
+| [0003](0003-hocuspocus-sync-server-django-control-plane.md) | Hocuspocus as sync server; Django stays as the control plane | Accepted |
+| [0004](0004-monorepo-and-toolchain.md) | Monorepo layout and toolchain choices | Accepted |
+
+## Template
+
+```markdown
+# NNNN. Title
+
+- Status: Proposed | Accepted | Superseded by NNNN
+- Date: YYYY-MM-DD
+
+## Context
+What forces are at play? What problem are we solving?
+
+## Decision
+What we are doing, stated plainly.
+
+## Alternatives considered
+What else was on the table and why it lost.
+
+## Consequences
+What becomes easier, what becomes harder, what we must now watch out for.
+```
