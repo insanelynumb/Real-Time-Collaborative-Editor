@@ -32,4 +32,7 @@ RUN DJANGO_SECRET_KEY=build-only \
 
 USER app
 EXPOSE 8000
-CMD ["uvicorn", "config.asgi:application", "--host", "0.0.0.0", "--port", "8000"]
+# Plain WSGI under gunicorn: the real-time traffic is served by the Node sync service, not Django.
+# WEB_CONCURRENCY (read by gunicorn itself) sets the number of worker processes.
+ENV WEB_CONCURRENCY=2
+CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "--worker-tmp-dir", "/dev/shm"]

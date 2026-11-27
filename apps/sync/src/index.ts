@@ -1,4 +1,6 @@
 import { ConfigError, loadConfig, type Config } from './config.js'
+import { checkDatabase, createDocumentStore } from './db/document-store.js'
+import { createPool } from './db/pool.js'
 import { createLogger } from './logger.js'
 import { createSyncApp } from './server.js'
 
@@ -14,13 +16,22 @@ try {
 }
 
 const logger = createLogger(config.logLevel, config.name)
-const app = createSyncApp(config, logger)
+const pool = createPool(config, logger)
+const app = createSyncApp({
+  config,
+  logger,
+  store: createDocumentStore(pool),
+  checkDatabase: () => checkDatabase(pool),
+})
 
 let stopping = false
 async function stop(reason: string, exitCode = 0): Promise<void> {
   if (stopping) return
   stopping = true
+  // Order matters: stop the server first (it flushes pending saves THROUGH the pool),
+  // and only then close the pool.
   const outcome = await app.shutdown(reason)
+  await pool.end().catch((err: unknown) => logger.error({ err }, 'error closing database pool'))
   process.exit(outcome === 'closed' ? exitCode : 1)
 }
 
@@ -37,5 +48,11 @@ process.on('unhandledRejection', (reason) => {
   logger.fatal({ err: reason }, 'unhandled rejection')
   void stop('unhandledRejection', 1)
 })
+
+// Not fatal if the database is down at boot: stay alive (liveness) but report not-ready until it
+// recovers, instead of crash-looping.
+await checkDatabase(pool).catch((err: unknown) =>
+  logger.error({ err }, 'database is not reachable or not migrated yet; /readyz will report unavailable'),
+)
 
 await app.start()

@@ -23,7 +23,7 @@ updates:
         patterns: ["eslint*", "@eslint/*", "typescript-eslint", "typescript", "vitest", "vite", "@vitejs/*"]
 
   - package-ecosystem: docker
-    directories: ["/apps/api", "/apps/sync"]
+    directories: ["/apps/api", "/apps/sync", "/apps/web"]
     schedule:
       interval: weekly
 

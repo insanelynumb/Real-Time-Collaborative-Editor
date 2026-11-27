@@ -32,14 +32,12 @@ ALLOWED_HOSTS: list[str] = env.list("DJANGO_ALLOWED_HOSTS", default=[])
 CSRF_TRUSTED_ORIGINS: list[str] = env.list("DJANGO_CSRF_TRUSTED_ORIGINS", default=[])
 
 INSTALLED_APPS = [
-    "channels",  # legacy realtime stack, removed in Phase 1
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
-    "documents",  # legacy Quill/Channels app, removed in Phase 1
 ]
 
 MIDDLEWARE = [
@@ -72,27 +70,24 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "config.wsgi.application"
-ASGI_APPLICATION = "config.asgi.application"
 
 # --- Database ---------------------------------------------------------------
 # PostgreSQL only (dev, CI and prod all use it, so behaviour matches everywhere).
 
 DATABASES = {"default": env.db("DATABASE_URL")}
 DATABASES["default"].setdefault("OPTIONS", {})["connect_timeout"] = 5
+# Reuse connections for up to a minute instead of opening one per request, and check a reused
+# connection is still alive before handing it to a request. (Not possible under ASGI, which the
+# retired WebSocket code needed; gunicorn's WSGI workers are fine.)
+DATABASES["default"]["CONN_MAX_AGE"] = env.int("DJANGO_DB_CONN_MAX_AGE", default=60)
+DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# --- Redis: channel layer + cache (both only needed by the legacy app for now) -
+# --- Redis: cache (rate limiting and permission events arrive in Phase 2) -----
 
 # Base URL without a database suffix, e.g. redis://localhost:6379
 REDIS_URL: str = env("REDIS_URL")
-
-CHANNEL_LAYERS = {
-    "default": {
-        "BACKEND": "channels_redis.core.RedisChannelLayer",
-        "CONFIG": {"hosts": [f"{REDIS_URL}/0"]},
-    },
-}
 
 CACHES = {
     "default": {

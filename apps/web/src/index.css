@@ -1,14 +1,207 @@
 :root {
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
   color-scheme: light dark;
+  --border: #c9ced6;
+  --muted: #5b6573;
+  --accent: #2b59ff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --bg-soft: rgba(127, 127, 127, 0.1);
 }
 
 body {
   margin: 0;
 }
 
-main {
-  max-width: 48rem;
+a {
+  color: var(--accent);
+}
+
+/* ---- header ------------------------------------------------------------- */
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.6rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  font-weight: 650;
+  text-decoration: none;
+  color: inherit;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.button {
+  font: inherit;
+  padding: 0.35rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.button:hover {
+  background: var(--bg-soft);
+}
+
+.copy-feedback {
+  min-width: 9rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* ---- page ----------------------------------------------------------------- */
+.page {
+  max-width: 52rem;
+  margin: 1.5rem auto;
+  padding: 0 1rem;
+}
+
+.loading {
+  color: var(--muted);
+}
+
+.message {
+  max-width: 40rem;
   margin: 4rem auto;
   padding: 0 1rem;
+}
+
+/* ---- status --------------------------------------------------------------- */
+.status {
+  margin: 0.75rem 0 0;
+  font-size: 0.875rem;
+}
+
+.status-ok {
+  color: var(--ok);
+}
+
+.status-busy {
+  color: var(--muted);
+}
+
+.status-warn {
+  color: var(--warn);
+}
+
+.banner {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: 6px;
+}
+
+.banner-error {
+  border: 1px solid #cf222e;
+}
+
+/* ---- editor --------------------------------------------------------------- */
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.4rem;
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+}
+
+.toolbar select,
+.tool,
+.colour {
+  font: inherit;
+  font-size: 0.875rem;
+}
+
+.tool {
+  min-width: 2rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tool:hover {
+  background: var(--bg-soft);
+}
+
+.tool[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--bg-soft);
+}
+
+.separator {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+}
+
+.colour {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.colour input {
+  width: 1.75rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 1px solid var(--border);
+}
+
+.tiptap.document {
+  min-height: 24rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0 0 8px 8px;
+  outline: none;
+  line-height: 1.6;
+}
+
+.tiptap.document:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.tiptap.document :first-child {
+  margin-top: 0;
+}
+
+.tiptap.document blockquote {
+  margin-left: 0;
+  padding-left: 1rem;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+
+.tiptap.document code {
+  padding: 0.1rem 0.3rem;
+  border-radius: 4px;
+  background: var(--bg-soft);
+  font-size: 0.9em;
+}
+
+.tiptap.document pre {
+  padding: 0.75rem 1rem;
+  border-radius: 6px;
+  background: var(--bg-soft);
+  overflow-x: auto;
+}
+
+.tiptap.document pre code {
+  padding: 0;
+  background: none;
 }

@@ -13,6 +13,8 @@ Rules of the road:
 | [0002](0002-tiptap-prosemirror-editor.md) | Use Tiptap on ProseMirror as the editor, replacing Quill | Accepted |
 | [0003](0003-hocuspocus-sync-server-django-control-plane.md) | Hocuspocus as sync server; Django stays as the control plane | Accepted |
 | [0004](0004-monorepo-and-toolchain.md) | Monorepo layout and toolchain choices | Accepted |
+| [0005](0005-document-persistence.md) | One merge-safe Yjs state row per document; sync service owns its schema | Accepted |
+| [0006](0006-auth-deny-by-default-dev-open.md) | Deny connections by default; `dev-open` is development-only | Accepted |
 
 ## Template
 

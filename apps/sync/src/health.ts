@@ -5,18 +5,39 @@ export interface HealthState {
   draining: boolean
 }
 
-function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers })
+export interface HealthDeps {
+  state: HealthState
+  /** Rejects if the database is unreachable or the schema is missing. */
+  checkDatabase: () => Promise<void>
+}
+
+function send(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    ...headers,
+  })
   res.end(JSON.stringify(body))
 }
 
 /**
  * Plain-HTTP routes served on the same port as the WebSocket endpoint.
  * Everything that is not a known route is a 404.
- *  - /healthz  liveness: the process is up (never depends on anything else).
- *  - /readyz   readiness: able to take new connections (fails while draining).
+ *  - /healthz  liveness: the process is up. Depends on NOTHING else, so a database
+ *              outage never makes an orchestrator restart a healthy process.
+ *  - /readyz   readiness: able to serve. Fails while draining or if the database is
+ *              unreachable / not migrated.
  */
-export function handleHttp(req: IncomingMessage, res: ServerResponse, state: HealthState): void {
+export async function handleHttp(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: HealthDeps,
+): Promise<void> {
   const path = (req.url ?? '/').split('?')[0]
 
   if (path !== '/healthz' && path !== '/readyz') {
@@ -29,10 +50,21 @@ export function handleHttp(req: IncomingMessage, res: ServerResponse, state: Hea
     return
   }
 
-  if (path === '/readyz' && state.draining) {
+  if (path === '/healthz') {
+    send(res, 200, { status: 'ok' })
+    return
+  }
+
+  if (deps.state.draining) {
     send(res, 503, { status: 'draining' })
     return
   }
 
-  send(res, 200, { status: 'ok' })
+  try {
+    await deps.checkDatabase()
+    send(res, 200, { status: 'ok', checks: { database: 'ok' } })
+  } catch {
+    // The caller logs the underlying error; the response never leaks details.
+    send(res, 503, { status: 'unavailable', checks: { database: 'fail' } })
+  }
 }

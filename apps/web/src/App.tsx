@@ -1,8 +1,15 @@
+import { Route, Routes } from 'react-router'
+
+import { DocumentPage } from './pages/DocumentPage.tsx'
+import { NotFoundPage } from './pages/ErrorPages.tsx'
+import { NewDocumentPage } from './pages/NewDocumentPage.tsx'
+
 export default function App() {
   return (
-    <main>
-      <h1>Collaborative Editor</h1>
-      <p>Foundation build. The real-time editor arrives in Phase 1.</p>
-    </main>
+    <Routes>
+      <Route path="/" element={<NewDocumentPage />} />
+      <Route path="/d/:documentId" element={<DocumentPage />} />
+      <Route path="*" element={<NotFoundPage />} />
+    </Routes>
   )
 }

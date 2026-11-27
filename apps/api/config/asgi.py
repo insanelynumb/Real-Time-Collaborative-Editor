@@ -1,24 +1,17 @@
 """
 ASGI config for the collab-editor API.
 
-It exposes the ASGI callable as a module-level variable named ``application``.
+Real-time traffic does NOT go through Django any more: it is served by the Node sync service.
+Django is a plain request/response API, served by gunicorn through `config.wsgi`. This file is the
+standard Django entry point, kept so an ASGI server can still be used if that is ever wanted.
 
-For more information on this file, see
 https://docs.djangoproject.com/en/5.2/howto/deployment/asgi/
 """
 
 import os
 
-from channels.auth import AuthMiddlewareStack
-from channels.routing import ProtocolTypeRouter, URLRouter
 from django.core.asgi import get_asgi_application
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
-import documents.routing
 
-application = ProtocolTypeRouter(
-    {
-        "http": get_asgi_application(),
-        "websocket": AuthMiddlewareStack(URLRouter(documents.routing.ws_urlpatterns)),
-    }
-)
+application = get_asgi_application()

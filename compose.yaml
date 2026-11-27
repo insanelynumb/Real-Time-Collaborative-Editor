@@ -1,7 +1,7 @@
 name: collab-editor
 
-# Local development stack. `docker compose up -d postgres redis` starts only the
-# data services (run the apps natively); `docker compose up --build` starts everything.
+# Local development stack. `docker compose up -d postgres redis` starts only the data services
+# (run the apps natively); `docker compose up --build` starts everything.
 # Published ports bind to 127.0.0.1 so nothing is exposed to your network.
 
 services:
@@ -25,7 +25,7 @@ services:
   redis:
     image: redis:8
     restart: unless-stopped
-    # Nothing durable lives in Redis (pub/sub, cache, rate limits), so persistence is off.
+    # Nothing durable lives in Redis (cache now; pub/sub and rate limits later), so persistence is off.
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:${REDIS_PORT:-6380}:6379"
@@ -55,7 +55,7 @@ services:
     command:
       - sh
       - -c
-      - python manage.py migrate --noinput && exec uvicorn config.asgi:application --host 0.0.0.0 --port 8000
+      - python manage.py migrate --noinput && exec gunicorn config.wsgi:application --bind 0.0.0.0:8000 --access-logfile - --worker-tmp-dir /dev/shm
     ports:
       - "127.0.0.1:${API_PORT:-8010}:8000"
     healthcheck:
@@ -74,10 +74,20 @@ services:
       context: .
       dockerfile: apps/sync/Dockerfile
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
       SYNC_PORT: "1234" # container-internal port; the published host port is SYNC_PORT from .env
       SYNC_NAME: ${SYNC_NAME:-sync-local-1}
       SYNC_LOG_LEVEL: ${SYNC_LOG_LEVEL:-info}
+      # Safe defaults: anything not set explicitly is treated as production with auth denied.
+      SYNC_ENV: ${SYNC_ENV:-production}
+      SYNC_AUTH_MODE: ${SYNC_AUTH_MODE:-deny}
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    # The sync service owns its own schema (see apps/sync/migrations). Dev convenience: migrate on
+    # start. In production run `node dist/migrate.js` as a separate release step.
+    command: ["sh", "-c", "node dist/migrate.js && exec node dist/index.js"]
     ports:
       - "127.0.0.1:${SYNC_PORT:-1234}:1234"
     # Must exceed SYNC_SHUTDOWN_TIMEOUT_MS (20s) so Docker never SIGKILLs a graceful flush.
@@ -91,7 +101,24 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
-      start_period: 10s
+      start_period: 15s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # The URL the BROWSER uses to reach the sync service (inlined into the bundle at build time).
+        VITE_SYNC_URL: ${VITE_SYNC_URL:-ws://localhost:1234}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
 
 volumes:
   pgdata:
