@@ -41,6 +41,8 @@ jobs:
       DJANGO_SECRET_KEY: ci-only-not-a-secret
       DATABASE_URL: postgres://collab:collab@localhost:5432/collab
       REDIS_URL: redis://localhost:6379
+      # base64url of the 32 bytes "ci-only-ticket-seed-not-a-secret"
+      TICKET_SIGNING_SEED: Y2ktb25seS10aWNrZXQtc2VlZC1ub3QtYS1zZWNyZXQ
     steps:
       - uses: actions/checkout@v7
 
@@ -81,8 +83,9 @@ jobs:
     name: Web + Sync (Node)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The sync service's tests run against a REAL PostgreSQL. Each run creates its own throwaway
-    # database and drops it afterwards, so nothing here is shared or left behind.
+    # The sync service's tests run against a REAL PostgreSQL (each run creates its own throwaway
+    # database and drops it afterwards) and a REAL Redis (the permission-events subscriber is
+    # tested against it, including a dropped connection).
     services:
       postgres:
         image: postgres:17
@@ -97,9 +100,19 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
-      # Throwaway value for CI only; nothing here is a real secret.
+      # Throwaway values for CI only; nothing here is a real secret.
       DATABASE_URL: postgres://collab:collab@localhost:5432/collab
+      REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v7
 
@@ -152,6 +165,29 @@ jobs:
           # The web app, including a client-side route that only works if the SPA fallback is configured.
           curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:${WEB_PORT}/"
           curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:${WEB_PORT}/d/92238aaf-14af-4afd-b598-b6fba615ae83"
+          # The API is reachable THROUGH the web app's /api proxy (this is how browsers call it).
+          curl --fail --silent --show-error "http://127.0.0.1:${WEB_PORT}/api/auth/me" | grep --fixed-strings '"user": null'
+          # Django publishes the ticket-verification keys, and only PUBLIC material (no private "d").
+          keys="$(curl --fail --silent --show-error "http://127.0.0.1:${API_PORT}/.well-known/jwks.json")"
+          echo "$keys" | grep --fixed-strings '"kty": "OKP"'
+          if echo "$keys" | grep --quiet '"d"'; then echo "private key material in JWKS!"; exit 1; fi
+          # The web app ships a Content-Security-Policy that names the sync service.
+          curl --fail --silent --show-error --head "http://127.0.0.1:${WEB_PORT}/" | grep --ignore-case 'content-security-policy: .*script-src .self.'
+
+      # The decisive check: a scripted run through the REAL stack, as a browser would use it:
+      # accounts, CSRF, tickets, Origin checks, read-only enforcement, live role changes via Redis,
+      # removal, link access and deletion.
+      - run: corepack enable
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile --filter @collab/sync...
+
+      - name: End-to-end check against the running stack
+        run: pnpm --filter @collab/sync run e2e
 
       - name: Show logs if anything failed
         if: failure()

@@ -1,6 +1,6 @@
 # 0006. Deny connections by default; `dev-open` is an explicit, development-only escape hatch
 
-- Status: Accepted
+- Status: **Superseded by [0008](0008-signed-websocket-tickets.md)** (Phase 2). `dev-open`, `SYNC_ENV` and `SYNC_AUTH_MODE` no longer exist; every connection needs a signed ticket. The reasoning below is kept as history, and the lessons about Hocuspocus (it is open by default; reject with an empty message) still apply.
 - Date: 2026-11-25
 
 ## Context

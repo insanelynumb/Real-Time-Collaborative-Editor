@@ -11,6 +11,11 @@ updates:
     groups:
       django:
         patterns: ["django", "django-*"]
+    ignore:
+      # cryptography 47+ crashes (SIGILL) when its Rust extension loads inside Docker on the
+      # project's Apple Silicon dev setup. See the comment in apps/api/pyproject.toml before lifting this.
+      - dependency-name: "cryptography"
+        versions: [">=47"]
 
   - package-ecosystem: npm # also covers the pnpm workspace and lockfile
     directory: /

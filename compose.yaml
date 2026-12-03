@@ -47,7 +47,14 @@ services:
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?run `make env` to generate .env}
       DJANGO_DEBUG: ${DJANGO_DEBUG:-false}
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,api
-      DJANGO_CSRF_TRUSTED_ORIGINS: http://localhost:${API_PORT:-8010}
+      # The browser reaches the API through the web container's /api proxy, so its Origin is the web
+      # app's (and the direct API port is listed for the Django admin).
+      DJANGO_CSRF_TRUSTED_ORIGINS: http://localhost:${WEB_PORT:-5173},http://localhost:${API_PORT:-8010}
+      # One reverse proxy (the web container's nginx) sits in front: trust exactly one X-Forwarded-For hop.
+      DJANGO_TRUSTED_PROXY_COUNT: 1
+      REGISTRATION_OPEN: ${REGISTRATION_OPEN:-true}
+      # Signs the WebSocket tickets. Only this service has it.
+      TICKET_SIGNING_SEED: ${TICKET_SIGNING_SEED:?run `make env` to generate .env}
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -77,14 +84,22 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
     environment:
       SYNC_PORT: "1234" # container-internal port; the published host port is SYNC_PORT from .env
       SYNC_NAME: ${SYNC_NAME:-sync-local-1}
       SYNC_LOG_LEVEL: ${SYNC_LOG_LEVEL:-info}
-      # Safe defaults: anything not set explicitly is treated as production with auth denied.
-      SYNC_ENV: ${SYNC_ENV:-production}
-      SYNC_AUTH_MODE: ${SYNC_AUTH_MODE:-deny}
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # Who may connect: a holder of a ticket signed by Django (public keys fetched from the API),
+      # from a page served by the web app. There is no way to switch authentication off.
+      SYNC_TICKET_JWKS_URL: http://api:8000/.well-known/jwks.json
+      # Comma-separated browser origins allowed to open a WebSocket. Defaults to the web container's own.
+      SYNC_ALLOWED_ORIGINS: ${SYNC_ALLOWED_ORIGINS:-http://localhost:${WEB_PORT:-5173}}
+      # Hears "someone's access changed" from Django and drops those connections immediately.
+      SYNC_REDIS_URL: redis://redis:6379
     # The sync service owns its own schema (see apps/sync/migrations). Dev convenience: migrate on
     # start. In production run `node dist/migrate.js` as a separate release step.
     command: ["sh", "-c", "node dist/migrate.js && exec node dist/index.js"]
@@ -111,6 +126,14 @@ services:
         # The URL the BROWSER uses to reach the sync service (inlined into the bundle at build time).
         VITE_SYNC_URL: ${VITE_SYNC_URL:-ws://localhost:1234}
     restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      # Rendered into nginx's config at start: where /api is proxied, and which WebSocket origin the
+      # Content-Security-Policy allows. SYNC_ORIGIN must match VITE_SYNC_URL above.
+      API_UPSTREAM: http://api:8000
+      SYNC_ORIGIN: ${VITE_SYNC_URL:-ws://localhost:1234}
     ports:
       - "127.0.0.1:${WEB_PORT:-5173}:8080"
     healthcheck:

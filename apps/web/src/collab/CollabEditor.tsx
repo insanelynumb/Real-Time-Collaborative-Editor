@@ -1,8 +1,7 @@
 import { createEditorExtensions } from '@collab/editor-schema'
-import type { HocuspocusProvider } from '@hocuspocus/provider'
 import Collaboration from '@tiptap/extension-collaboration'
 import { EditorContent, useEditor } from '@tiptap/react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type * as Y from 'yjs'
 
 import { Toolbar } from './Toolbar.tsx'
@@ -11,14 +10,25 @@ import { Toolbar } from './Toolbar.tsx'
  * The editor. It is mounted only AFTER the first sync, so it never sees a half-loaded
  * document, and receives an already-synced Yjs document: it never creates content itself
  * (the server seeds new documents).
+ *
+ * `readOnly` is what the SERVER granted. Hiding the toolbar and making the text non-editable is
+ * a courtesy so people are not offered things that cannot work; the server drops a read-only
+ * connection's changes regardless, so a modified client gains nothing.
  */
-export function CollabEditor({ ydoc }: { ydoc: Y.Doc; provider: HocuspocusProvider }) {
+export function CollabEditor({ ydoc, readOnly }: { ydoc: Y.Doc; readOnly: boolean }) {
   const [contentError, setContentError] = useState<string | null>(null)
+  const editable = !readOnly && contentError === null
 
   const editor = useEditor(
     {
       extensions: [...createEditorExtensions(), Collaboration.configure({ document: ydoc })],
+      // Tiptap normally injects a <style> element into <head> at runtime. Our Content-Security-Policy
+      // (rightly) refuses inline <style> elements, so that would be blocked and the editor would
+      // lose rules it depends on (such as `white-space: pre-wrap`). The same rules live in
+      // index.css instead, where the policy allows them.
+      injectCSS: false,
       // Undo/redo come from the Collaboration extension: per-user and CRDT-aware.
+      editable,
 
       // If the document contains something this version of the app does not understand
       // (for example a node type added by a NEWER version), do NOT strip it: stripping is
@@ -41,6 +51,12 @@ export function CollabEditor({ ydoc }: { ydoc: Y.Doc; provider: HocuspocusProvid
     [ydoc],
   )
 
+  // The server can change a connection's access mid-session (the owner changes a role and the
+  // client reconnects with the new one), so editability follows the prop, not just its first value.
+  useEffect(() => {
+    editor?.setEditable(editable)
+  }, [editor, editable])
+
   return (
     <div className="editor">
       {contentError !== null && (
@@ -49,7 +65,12 @@ export function CollabEditor({ ydoc }: { ydoc: Y.Doc; provider: HocuspocusProvid
           protect it. Reload the page to get the latest version.
         </p>
       )}
-      <Toolbar editor={editor} />
+      {readOnly && (
+        <p className="banner banner-info" role="status">
+          You can read this document but not edit it.
+        </p>
+      )}
+      {editable && <Toolbar editor={editor} />}
       <EditorContent editor={editor} />
     </div>
   )

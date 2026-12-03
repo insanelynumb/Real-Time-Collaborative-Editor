@@ -10,11 +10,11 @@ API_PORT ?= 8010
 PNPM := corepack pnpm
 
 .PHONY: help env install packages infra-up infra-down up down logs migrate migrate-api migrate-sync \
-        api sync web import-legacy lint format typecheck test test-packages test-api test-sync test-web test-scripts \
-        check clean
+        api sync web import-legacy adopt-document e2e reset-limits lint format typecheck test test-packages \
+        test-api test-sync test-web test-scripts check clean
 
 help: ## Show this help
-	@grep -hE '^[a-zA-Z_-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk 'BEGIN {FS = ":.*## "} {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk 'BEGIN {FS = ":.*## "} {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
 # ---- setup ------------------------------------------------------------------
 
@@ -67,6 +67,22 @@ web: packages ## Run the Vite dev server (http://localhost:5173)
 
 import-legacy: migrate-sync ## One-time: import the old Quill rooms (use ARGS=--dry-run to preview)
 	cd apps/sync && $(PNPM) run import-legacy $(ARGS)
+
+# Imported documents exist in the sync service but have no owner, so nobody can open them until
+# they are adopted by an account:  make adopt-document ID=<room-uuid> EMAIL=you@example.com
+adopt-document: migrate-api ## Give an owner to an imported document (ID=<uuid> EMAIL=<account>)
+	@test -n "$(ID)" -a -n "$(EMAIL)" || { echo "usage: make adopt-document ID=<document-uuid> EMAIL=<account email>"; exit 1; }
+	cd apps/api && uv run python manage.py adopt_document $(ID) $(EMAIL)
+
+# ---- verifying a running stack ---------------------------------------------------
+
+e2e: ## End-to-end check against the RUNNING stack (run `make up` first)
+	cd apps/sync && $(PNPM) run e2e
+
+# Registration and login are rate limited per address, so repeated end-to-end runs can hit the
+# limit. This clears the counters. Development only: it empties the API's Redis cache database.
+reset-limits: ## Clear rate-limit counters in the dev Redis (development only)
+	docker compose exec -T redis redis-cli -n 1 flushdb
 
 # ---- quality gates ----------------------------------------------------------
 

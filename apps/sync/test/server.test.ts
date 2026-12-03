@@ -88,31 +88,8 @@ describe('HTTP routes', () => {
   })
 })
 
-describe('auth mode: deny (the default)', () => {
-  it('rejects every connection, even for a valid document id', async () => {
-    running = await startTestApp({ SYNC_AUTH_MODE: 'deny' })
-    const client = connectClient(running.port, randomUUID())
-
-    expect(await withTimeout(client.rejected, 5000, 'rejection')).toBe('Forbidden')
-    expect(running.app.server.hocuspocus.getDocumentsCount()).toBe(0) // nothing was loaded
-    client.destroy()
-  })
-
-  it('does not print a stack trace for each rejected connection', async () => {
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    running = await startTestApp({ SYNC_AUTH_MODE: 'deny' })
-    const client = connectClient(running.port, randomUUID())
-
-    await withTimeout(client.rejected, 5000, 'rejection')
-
-    expect(consoleError).not.toHaveBeenCalled()
-    consoleError.mockRestore()
-    client.destroy()
-  })
-})
-
-describe('auth mode: dev-open', () => {
-  it('lets a client with a valid document id connect and sync', async () => {
+describe('connections', () => {
+  it('lets a client with a valid ticket connect and sync', async () => {
     running = await startTestApp()
     const client = connectClient(running.port, randomUUID())
 
@@ -133,6 +110,18 @@ describe('auth mode: dev-open', () => {
 
     expect(await withTimeout(client.rejected, 5000, 'rejection')).toBe('Forbidden')
     expect(running.app.server.hocuspocus.getDocumentsCount()).toBe(0)
+    client.destroy()
+  })
+
+  it('does not print a stack trace for each rejected connection', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    running = await startTestApp()
+    const client = connectClient(running.port, 'not-a-uuid')
+
+    await withTimeout(client.rejected, 5000, 'rejection')
+
+    expect(consoleError).not.toHaveBeenCalled()
+    consoleError.mockRestore()
     client.destroy()
   })
 })

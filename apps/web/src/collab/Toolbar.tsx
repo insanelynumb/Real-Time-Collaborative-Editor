@@ -27,7 +27,7 @@ export function Toolbar({ editor }: { editor: Editor }) {
 
   const run = () => editor.chain().focus()
   const toggle = (label: string, active: boolean, onClick: () => void, content: React.ReactNode) => (
-    <button type="button" className="tool" aria-label={label} title={label} aria-pressed={active} onClick={onClick}>
+    <button key={label} type="button" className="tool" aria-label={label} title={label} aria-pressed={active} onClick={onClick}>
       {content}
     </button>
   )

@@ -13,6 +13,8 @@ declare module 'vitest' {
     databaseUrl: string
     /** Connection URL with privileges to create more throwaway databases. */
     adminDatabaseUrl: string
+    /** A Redis server for the tests that exercise the real permission-events subscriber. */
+    redisUrl: string
   }
 }
 
@@ -39,6 +41,8 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
   project.provide('databaseUrl', db.url)
   project.provide('adminDatabaseUrl', adminUrl)
+  // Only the permission-events test talks to Redis; CI and `make infra-up` both provide one.
+  project.provide('redisUrl', process.env.REDIS_URL ?? 'redis://localhost:6380')
 
   return async () => {
     await db.drop()

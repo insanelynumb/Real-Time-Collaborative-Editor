@@ -13,26 +13,33 @@ The browser holds a CRDT copy of the document (a Yjs `Y.Doc`). The editor (Tipta
 ```
 ┌───────────────────────────── Browser ─────────────────────────────┐
 │ React app (Vite + TypeScript)                            built    │
-│  ├─ TanStack Query ───────────► REST: docs, sharing, comments     │
-│  │                                                   Phase 2/3    │
+│  ├─ TanStack Query ───────────► REST /api: login, documents,      │
+│  │                                sharing, tickets       built    │
+│  │                              comments                 Phase 3  │
 │  └─ Tiptap editor                                        built    │
 │      ├─ ProseMirror (schema from @collab/editor-schema)  built    │
 │      ├─ y-tiptap binding ⇄ Y.Doc                         built    │
 │      ├─ y-indexeddb (offline copy)                      Phase 3   │
-│      └─ HocuspocusProvider (sync; awareness: Phase 3)    built    │
-└───────────────┬───────────────────────────────┬───────────────────┘
-          HTTPS │                               │ WSS (dev-open now; ticket = token in Phase 2)
-                ▼                               ▼
-        Django API (control plane)       Sync service (data plane)
-        built: health, admin             built: load/store documents,
-        Phase 2: accounts, roles,                seeding, merge-safe saves,
-                 tickets, JWKS                   health, graceful shutdown,
-        Phase 3: comments, history               own schema + migrations
-                                         Phase 2: verify tickets, read-only
-          │                                        │
-          └─────────────► PostgreSQL ◄─────────────┘   built
-                          Redis: Django cache (built);
-                          pub/sub, rate limits (Phase 2)
+│      └─ HocuspocusProvider (sync: built; awareness: Phase 3)      │
+└───────┬───────────────────────────────────────┬───────────────────┘
+ HTTPS  │ same origin: nginx (or the Vite       │ WSS, token = a 60 s ticket
+ /api   │ dev proxy) forwards /api to Django    │ fetched fresh on every connect
+        ▼                                       ▼
+Django API (control plane)  built       Sync service (data plane)  built
+  accounts: register, login (cookie      verifies the ticket (jose + the JWKS),
+    session, CSRF), Argon2 passwords     checks Origin on the HTTP upgrade,
+  documents: owner, members, link        read-only for viewers/commenters,
+    access, roles                        per-IP and per-connection limits,
+  tickets: EdDSA JWTs + /.well-known/    drops connections when access changes,
+    jwks.json                            retries failed saves, loads/stores
+  publishes "access changed" to Redis    documents, graceful shutdown
+  Phase 3: comments, history             owns its schema + migrations
+        │   ▲                                    │  ▲
+        │   └──── JWKS (public key) ─────────────┘  │ subscribes to
+        │                                            │ "access changed"
+        └──────────► PostgreSQL ◄────────────────────┘     built
+                     Redis: Django cache and rate limits, the permission
+                     channel (built); multi-node fan-out (Phase 4)
 ```
 
 ## 3. Six invariants
@@ -50,79 +57,100 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 
 | Control plane: Django (`apps/api`) | Data plane: sync service (`apps/sync`) |
 |---|---|
-| Users, login, sessions | Live `Y.Doc` per open document |
-| Document list, titles | Merging and broadcasting updates |
-| Sharing, roles, invites, link settings | Presence and cursors (awareness) |
-| Comment threads, notifications | Debounced persistence |
-| Issuing WebSocket tickets | Read-only enforcement |
-| Export, search, audit log | Close/refresh connections on permission change |
+| Users, login, sessions (built) | Live `Y.Doc` per open document (built) |
+| Document list, titles (built) | Merging and broadcasting updates (built) |
+| Sharing, roles, link settings (built); invites by email (not built: needs email) | Presence and cursors (awareness) (Phase 3) |
+| Comment threads, notifications (Phase 3) | Debounced persistence, retry of failed saves (built) |
+| Issuing WebSocket tickets, publishing the key set (built) | Ticket verification, Origin check, read-only enforcement (built) |
+| Export, search, audit log (Phase 3 and later) | Close connections on permission change (built) |
 
-## 5. What exists today (Phase 1)
+## 5. What exists today (Phase 2)
 
 | Piece | State |
 |---|---|
 | Real-time editing: Tiptap + Yjs in the browser, Hocuspocus on the server; concurrent edits merge | built |
 | Documents persist in Postgres (merge-safe saves, flush on shutdown, survive restarts and database outages), see [ADR 0005](adr/0005-document-persistence.md) | built |
-| New documents are seeded by the server; link-based rooms at `/d/<uuid>`; `/` creates a new one | built |
+| A save that fails is retried with backoff and the document is kept in memory until it succeeds, so a database outage cannot lose edits even if every client leaves ([ADR 0009](adr/0009-authorization-and-enforcement.md)) | built |
 | Convergence proven by property tests, a real-server fuzz with network partitions, and real Tiptap editors | built |
 | Sync service owns its schema (`apps/sync/migrations`) and applies it with its own migration runner | built |
-| Access control: **deny-all by default**, `dev-open` for local development only ([ADR 0006](adr/0006-auth-deny-by-default-dev-open.md)) | built (placeholder) |
-| Legacy Quill data imported (`make import-legacy`; never overwrites an existing document) | built |
+| Accounts: email + password registration and login, server-side cookie sessions, CSRF protection, Argon2 hashing, rate limits ([ADR 0007](adr/0007-accounts-sessions-same-origin-api.md)) | built |
+| Documents with an owner, per-person roles (viewer, commenter, editor) and link access (off, view, edit) | built |
+| Signed 60-second EdDSA tickets and a JWKS endpoint; the sync service verifies them and binds each connection to one document and one role ([ADR 0008](adr/0008-signed-websocket-tickets.md)) | built |
+| Read-only enforced **by the sync service**; Origin required on the WebSocket upgrade; per-IP upgrade limit; per-connection message-flood limit | built |
+| Changing access takes effect at once: Django publishes on Redis, sync nodes close the affected sockets; a maximum connection age is the backstop | built |
+| Web app: login, register, dashboard, sharing dialog, role-aware editor, clear pages for "sign in", "no access", "not found", "unavailable"; a strict Content-Security-Policy | built |
+| Legacy Quill data imported (`make import-legacy`), then given an owner (`make adopt-document`) | built |
 | `GET /healthz`, `GET /readyz` on the API (Postgres + Redis) and the sync service (Postgres, fails while draining) | built |
-| Django: health endpoints and admin only. All real-time code was removed; it runs plain WSGI under gunicorn | built |
-| CI: lint, type-check, tests (sync against a real Postgres), migrations check, Django deploy checklist, container smoke test of all four services | built |
-| Offline persistence in the browser, presence/cursors, version history, comments | Phase 3 |
-| Accounts, roles, signed tickets, Origin checks, read-only enforcement | Phase 2 |
+| End-to-end script against the running stack (`make e2e`, 35 checks) | built |
+| CI: lint, type-check, tests (sync and API against real Postgres and Redis), migrations check, Django deploy checklist, container smoke test, e2e | built (not yet run on GitHub) |
+| Email verification, password reset, change password, inviting people who have no account | not built (needs outgoing email) |
+| Offline persistence in the browser, presence/cursors, version history, comments, export | Phase 3 |
 | Compaction of stored state, multi-node routing, load tests | Phase 4 |
 
-## 6. Key flows (target)
+## 6. Key flows
 
-**Open a document.** The client fetches document metadata from Django, creates a `Y.Doc`, loads the local copy from IndexedDB, then connects with `token: () => fetchTicket(docId)`. That function runs on every reconnect, so tickets are always fresh. The sync service verifies the ticket (signature, expiry, document, role), sets the connection read-only if the role requires it, loads the document if it is not in memory, and runs the sync handshake.
+**Register and sign in.** The web app asks `GET /api/auth/csrf` (which sets the CSRF cookie), then `POST /api/auth/register` or `/login` with the `X-CSRF-Token` header. Django answers with a `HttpOnly`, `SameSite=Lax` session cookie. The browser calls `/api` on its **own origin** and nginx (or the Vite dev proxy) forwards it, so there is no CORS and the cookie is first-party. A refused write is retried once after refreshing the CSRF token.
+
+**Open a document.** The page loads the document's metadata from Django (`401` if you are signed out and have no access, `403` if you are signed in and have none, `404` if it does not exist; ids are random 122-bit UUIDs, so nobody can probe for them). It creates a `Y.Doc` and connects with `token: () => fetchTicket(docId)`. That function runs on **every** connect and reconnect, so tickets are always fresh. `POST /api/documents/<id>/ticket` returns a 60-second signed JWT carrying `sub`, `name`, `doc` and `role`. The sync service checks the browser's `Origin`, verifies the signature against Django's JWKS (algorithm pinned, issuer, audience, expiry, `jti` and a 2-minute maximum age required), checks that `doc` equals the document being opened, sets the connection **read-only** if the role is viewer or commenter, loads the document if it is not in memory and runs the sync handshake. The provider reports the granted scope and the UI follows it.
 
 **Type a letter.** ProseMirror transaction → y-tiptap writes into the `Y.XmlFragment` → `Y.Doc` emits a tens-of-bytes update → provider sends it → server (if not read-only) applies and broadcasts → peers apply and render. After about 2 s of quiet (10 s maximum) the server persists.
 
 **A viewer tries to edit.** A tampered client sends an update; the server's read-only flag drops it and replies with a negative sync status. Hiding the toolbar is cosmetic; this is the real enforcement.
 
-**Offline, then back.** Editing continues locally and is saved to IndexedDB. On reconnect the client gets a fresh ticket and the handshake exchanges state vectors, so each side receives only what it missed.
+**Permission change.** Changing a member, a role, link access or deleting a document makes Django publish `{documentId, userId|null}` on the Redis channel `collab:perm-changed`, after the database transaction commits. Every sync node closes the WebSocket of the matching connections (`null` means everyone). The provider reconnects and asks for a new ticket: removed people are refused, demoted people come back read-only, and the page swaps in place without a reload. If a node loses and regains its Redis connection it cannot know what it missed, so it closes everything. Whatever happens to Redis, every connection also ends after at most 15 minutes (plus or minus 10%), which forces a fresh ticket.
 
-**Permission change.** Django publishes `perm.changed` on Redis; sync nodes close connections for that document; clients reconnect and ask for new tickets, and anyone who lost access is refused. A periodic token re-check and a per-connection session deadline are the backstop.
+**A save fails.** If Postgres rejects a save, the document stays in memory and `UnsavedDocuments` retries it on its own with exponential backoff (1 s up to 30 s, with jitter). While it is unsaved the server refuses to unload it, even if every client leaves. When a save succeeds it is released. At shutdown the server makes one last attempt.
 
-**Restore a version.** Restoring is a *new forward edit* that replaces the content with the old content, not an overwrite, so every client sees it and the previous state stays recoverable.
+**Offline, then back (Phase 3 adds the browser copy).** Editing continues locally. On reconnect the client gets a fresh ticket and the handshake exchanges state vectors, so each side receives only what it missed. Until Phase 3, the offline edits live only in the open tab.
+
+**Restore a version (Phase 3).** Restoring is a *new forward edit* that replaces the content with the old content, not an overwrite, so every client sees it and the previous state stays recoverable.
 
 **Rolling deploy.** SIGTERM → readiness fails → connections close → pending saves flush (bounded by a timeout) → exit. Clients reconnect elsewhere and re-sync.
 
 ## 7. Failure behaviour
 
-Rows marked **verified** were exercised in Phase 1 (automated tests, and a real browser against the running stack).
+Rows marked **verified** were exercised by automated tests and, where noted, a real browser against the running stack.
 
 | Failure | Effect | Why it is safe |
 |---|---|---|
 | Sync node crashes | Up to a few seconds of unsaved server state are lost | Clients keep full copies and re-send what the server lacks |
 | Sync server restarts mid-session | Browsers show "Offline… keep this tab open", stay editable, then reconnect automatically (about 5 s in testing) | **Verified.** Two tabs made *different* offline edits and both survived the merge. Until browser offline storage exists (Phase 3), edits live only in the open tab |
-| Postgres down | Saves fail | **Verified.** A failing store keeps the document in memory and retries on the next save; editing continues |
+| Postgres down | Saves fail | **Verified.** The failed document is kept in memory and retried with backoff; it cannot be unloaded while unsaved, even if every client leaves; the shutdown flush tries once more |
 | Network partition between a client and the server | The client keeps editing; the provider reconnects by itself | **Verified** by a fuzz test that cuts and restores real connections (150 seeds) |
-| Redis down | Cross-node fan-out and permission events stop | A single node is unaffected; the session deadline bounds how stale a permission can be (Phase 2/4) |
-| Django down | Open sessions keep editing; new connections cannot get tickets | The data plane does not call Django per keystroke |
+| Redis down | Open sessions keep editing, but access changes are not pushed to sync nodes, and Django's login, registration, document creation and **ticket** endpoints fail with a server error, because their rate limiter needs Redis and fails closed (not covered by a test; `/readyz` reports it) | The connection-age limit bounds how stale a permission can be; on reconnect a node closes every connection so nothing stays stale. Failing closed means an outage cannot become an unlimited-password-guessing window; the cost is that reconnects cannot get tickets until Redis returns |
+| Django down | Open sessions keep editing; new connections cannot get tickets; the sync service keeps verifying with its cached key set for up to 10 minutes | The data plane does not call Django per keystroke |
+| Django unreachable when the sync service needs its key set (cold start) | The connection is refused with reason `Unavailable`, and the browser retries; a bad ticket is refused with `Forbidden`, and the browser stops | **Verified.** The two reasons are different so a client does not retry a definite "no" forever |
+| A viewer sends write messages | Dropped by the server | **Verified**, including a mutation check showing the test fails if the read-only flag is removed |
+| A page on another origin opens a WebSocket, or there is no `Origin` | Refused with HTTP 403 before the upgrade | **Verified** |
+| A client floods messages or opens connections in a loop | The socket is closed (code 4429) / HTTP 429 | **Verified.** The flood limiter closes instead of throwing because Hocuspocus logs a stack trace per thrown error |
+| A ticket is stolen | It works for up to 60 seconds, for that one document and role, from a non-browser client (which can send any `Origin`) | Accepted: no single-use `jti` tracking yet |
 | Content from a *newer* app version this one cannot display | Editing pauses, the content is kept | **Verified.** Left to defaults, the editor would delete the unknown content *for everyone*; the web app uses `enableContentCheck` and detaches from the shared document instead |
 
 ## 8. Scaling model
 
-Start with one node. To add nodes, route each document to one node by hashing its id in the URL path, and make saves merge-safe so a stale writer can never regress stored state (already true: see [ADR 0005](adr/0005-document-persistence.md)). The Redis extension is for availability when one document must be served from several nodes; it does not reduce CPU, because every instance handles every message.
+Start with one node. To add nodes, route each document to one node by hashing its id in the URL path, and make saves merge-safe so a stale writer can never regress stored state (already true: see [ADR 0005](adr/0005-document-persistence.md)). The Redis extension is for availability when one document must be served from several nodes; it does not reduce CPU, because every instance handles every message. The permission channel already works across nodes: each node subscribes and closes only the connections it holds.
 
 ## 9. Data model
 
 ```sql
--- Owned by the sync service: BUILT. Applied by its own migration runner (apps/sync/migrations).
+-- Owned by the sync service: built. Applied by its own migration runner (apps/sync/migrations).
 document_state (document_id uuid PRIMARY KEY, state bytea NOT NULL, created_at, updated_at)
 
--- Owned by Django: PLANNED for Phase 2
-documents   (id uuid pk, title, owner_id, link_access, schema_version, created_at, updated_at, deleted_at)
-memberships (document_id, user_id, role)           -- owner | editor | commenter | viewer
-comment_threads / comments / audit_log
+-- Owned by Django: built (apps/api/accounts, apps/api/documents)
+accounts_user       (id uuid pk, email unique, display_name, password (Argon2), is_active, is_staff,
+                     is_superuser, date_joined, last_login)
+documents_document  (id uuid pk, title, owner_id -> accounts_user, link_access, created_at,
+                     updated_at, deleted_at)       -- link_access: none | view | edit; soft delete
+documents_membership(id, document_id -> documents_document, user_id -> accounts_user, role,
+                     created_at)                   -- role: viewer | commenter | editor
+                                                   -- UNIQUE (document_id, user_id)
 
--- Owned by the sync service: PLANNED
-document_versions (id, document_id, state bytea, label, reason, created_by, created_at)   -- Phase 3
+-- Planned
+comment_threads / comments / audit_log                                                     -- Phase 3
+document_versions (id, document_id, state bytea, label, reason, created_by, created_at)   -- Phase 3, sync service
 document_text     (document_id pk, body, updated_at)                                       -- derived, for search
 ```
+
+The owner is stored on the document, not as a membership row; the effective role is the most permissive of ownership, membership and link access, computed in one function (`documents.permissions.resolve_role`). `document_state` has no foreign key to `documents_document` because the two services own their tables separately: a document id in `document_state` with no Django row is an *orphan* (an imported legacy room before `make adopt-document`), and nobody can open it.
 
 The sync service will get its own least-privilege database role (Django: read-only on its tables); today local development uses a single role.

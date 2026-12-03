@@ -38,6 +38,8 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "accounts",
+    "documents",
 ]
 
 MIDDLEWARE = [
@@ -49,6 +51,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "core.middleware.NoStoreApiMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -84,7 +87,7 @@ DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# --- Redis: cache (rate limiting and permission events arrive in Phase 2) -----
+# --- Redis: cache (rate limits) and permission events -------------------------
 
 # Base URL without a database suffix, e.g. redis://localhost:6379
 REDIS_URL: str = env("REDIS_URL")
@@ -96,14 +99,56 @@ CACHES = {
     }
 }
 
-# --- Auth -------------------------------------------------------------------
+# Django -> sync service: "someone's access to a document changed". Must match the sync
+# service's SYNC_PERMISSION_CHANNEL.
+PERMISSION_EVENTS_CHANNEL: str = env.str("PERMISSION_EVENTS_CHANNEL", default="collab:perm-changed")
+
+# --- Accounts and sessions ----------------------------------------------------
+
+AUTH_USER_MODEL = "accounts.User"
+
+# Argon2id first: memory-hard, so stolen hashes are expensive to crack on GPUs. PBKDF2 stays
+# listed only so any hash made by an older configuration still verifies (and is upgraded on login).
+PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+]
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
-    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
+    {
+        "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+        "OPTIONS": {"min_length": 10},
+    },
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
+
+# The browser talks to /api through the web app's own origin (a reverse proxy), so these are
+# first-party cookies: SameSite=Lax is enough and no cross-origin (CORS) access is configured.
+SESSION_COOKIE_HTTPONLY = True  # JavaScript can never read the session
+SESSION_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_AGE = env.int("DJANGO_SESSION_COOKIE_AGE", default=14 * 24 * 3600)
+# The CSRF cookie must be readable by our own JavaScript (it echoes it in a header).
+CSRF_COOKIE_HTTPONLY = False
+CSRF_COOKIE_SAMESITE = "Lax"
+
+REGISTRATION_OPEN: bool = env.bool("REGISTRATION_OPEN", default=True)
+
+# How many reverse proxies sit in front of Django and append to X-Forwarded-For. 0 means
+# clients connect directly. Getting this wrong lets clients forge their IP for rate limiting.
+TRUSTED_PROXY_COUNT: int = env.int("DJANGO_TRUSTED_PROXY_COUNT", default=0)
+
+# --- WebSocket tickets --------------------------------------------------------
+
+# Required: 32 random bytes, base64url without padding. Signs tickets (Ed25519). Only Django has
+# it; the sync service only ever sees the public key (via /.well-known/jwks.json).
+TICKET_SIGNING_SEED: str = env("TICKET_SIGNING_SEED")
+# Public keys (base64url `x`) of previous signing keys, kept published during a rotation.
+TICKET_RETIRED_PUBLIC_KEYS: list[str] = env.list("TICKET_RETIRED_PUBLIC_KEYS", default=[])
+TICKET_ISSUER: str = env.str("TICKET_ISSUER", default="collab-api")
+TICKET_AUDIENCE: str = env.str("TICKET_AUDIENCE", default="collab-sync")
+TICKET_TTL_SECONDS: int = env.int("TICKET_TTL_SECONDS", default=60)
 
 # --- Internationalisation ---------------------------------------------------
 
@@ -151,6 +196,9 @@ if not DEBUG:
     if env.bool("DJANGO_TRUST_X_FORWARDED_PROTO", default=False):
         # Only enable behind a proxy that strips/sets this header itself.
         SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Docs and the OpenAPI schema list every endpoint; only expose them while developing.
+API_DOCS_ENABLED = DEBUG
 
 # --- Logging ----------------------------------------------------------------
 

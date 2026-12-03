@@ -1,0 +1,68 @@
+# The web app's server (nginx-unprivileged, port 8080). This file is a TEMPLATE: when the container
+# starts, the image's entrypoint substitutes ${API_UPSTREAM} and ${SYNC_ORIGIN} (and only those two)
+# from the environment and writes /etc/nginx/conf.d/default.conf.
+#
+#   API_UPSTREAM  where Django listens, e.g. http://api:8000
+#   SYNC_ORIGIN   the sync service's public WebSocket origin, e.g. ws://localhost:1234 or wss://sync.example.com
+#                 (the browser is only allowed to open WebSockets to this origin: see the CSP below)
+server {
+    listen 8080;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Don't advertise the nginx version.
+    server_tokens off;
+
+    # IMPORTANT: nginx stops inheriting these as soon as a `location` declares ANY add_header of
+    # its own, silently dropping them from that location's responses. So the locations below set
+    # caching with `expires` (which is not an add_header) and never use add_header themselves.
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+
+    # Content-Security-Policy: what this page may load and talk to. If an attacker ever manages to
+    # get a <script> into a document (the stored-XSS the old app had), the browser refuses to run it.
+    #   script-src 'self'        only our own bundled JavaScript; no inline scripts, no eval
+    #   style-src 'self'         only our own stylesheet...
+    #   style-src-attr 'unsafe-inline'   ...except style="" ATTRIBUTES, which the editor needs for
+    #                            text colour and highlight. This allows attributes only, not <style>
+    #                            elements, and scripts stay locked down.
+    #   connect-src              fetch/XHR to this origin (the /api proxy) and WebSockets to the sync service
+    #   frame-ancestors 'none'   nobody may embed this app in a frame (clickjacking)
+    #   object-src 'none', base-uri 'self', form-action 'self'   close the remaining classic injection routes
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ${SYNC_ORIGIN}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+
+    # The API, on THIS origin. The browser never talks to Django directly, so session cookies are
+    # first-party and no cross-origin (CORS) access exists to misconfigure.
+    location /api/ {
+        proxy_pass ${API_UPSTREAM};
+        # Keep the browser's Host so Django's CSRF origin check sees the same origin the page has.
+        proxy_set_header Host $http_host;
+        # We are the edge: REPLACE X-Forwarded-For with the real peer address instead of appending
+        # to whatever the client sent, so it cannot be forged. (Django is told to trust one proxy.)
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        client_max_body_size 64k;
+        proxy_read_timeout 30s;
+    }
+
+    # Hashed build assets never change for a given file name, so browsers may cache them for a year.
+    location /assets/ {
+        try_files $uri =404;
+        expires 1y;
+    }
+
+    # The entry point must always be revalidated: it is what points at the current hashed assets.
+    location = /index.html {
+        expires -1;
+    }
+
+    # Single-page app: any other path is a client-side route (/d/<id>), so serve the app shell.
+    location / {
+        try_files $uri /index.html;
+    }
+}

@@ -1,7 +1,9 @@
+import { createRemoteKeys } from './auth/ticket.js'
 import { ConfigError, loadConfig, type Config } from './config.js'
 import { checkDatabase, createDocumentStore } from './db/document-store.js'
 import { createPool } from './db/pool.js'
 import { createLogger } from './logger.js'
+import { createRedisPermissionEvents } from './permissions.js'
 import { createSyncApp } from './server.js'
 
 let config: Config
@@ -22,6 +24,12 @@ const app = createSyncApp({
   logger,
   store: createDocumentStore(pool),
   checkDatabase: () => checkDatabase(pool),
+  ticketKeys: createRemoteKeys(config.ticket.jwksUrl),
+  permissionEvents: createRedisPermissionEvents({
+    url: config.redisUrl,
+    channel: config.permissionChannel,
+    logger,
+  }),
 })
 
 let stopping = false

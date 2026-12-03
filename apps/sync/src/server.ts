@@ -1,22 +1,32 @@
-import { Forbidden } from '@hocuspocus/common'
+import type { Duplex } from 'node:stream'
+
+import { Forbidden, type CloseEvent } from '@hocuspocus/common'
 import { Server } from '@hocuspocus/server'
 import { TiptapTransformer } from '@hocuspocus/transformer'
 import { COLLAB_FIELD, createEditorExtensions, createEmptyDoc } from '@collab/editor-schema'
+import type { JWTVerifyGetKey } from 'jose'
 import * as Y from 'yjs'
 
+import { clientAddress, isAllowedOrigin } from './auth/request.js'
+import { canWriteContent, TicketError, verifyTicket } from './auth/ticket.js'
 import type { Config } from './config.js'
+import { CLOSE_TOO_MANY_MESSAGES, dropConnections, dropExpiredConnections } from './connections.js'
+import type { ConnectionContext } from './context.js'
 import type { DocumentStore } from './db/document-store.js'
 import { isDocumentId } from './document-id.js'
 import { handleHttp, type HealthState } from './health.js'
+import { RateLimiter, TokenBucket } from './limits.js'
 import type { Logger } from './logger.js'
+import type { PermissionEvents } from './permissions.js'
 import { ConnectionRejected } from './rejections.js'
+import { UnsavedDocuments } from './unsaved.js'
+
+export type { ConnectionContext } from './context.js'
 
 export type ShutdownOutcome = 'closed' | 'timeout'
 
-/** Data attached to every authenticated connection (`context` in later hooks). */
-export interface ConnectionContext {
-  user: { id: string; name: string }
-}
+/** The client may try again shortly: we could not check its ticket right now. */
+const UNAVAILABLE: CloseEvent = { code: 4503, reason: 'Unavailable' }
 
 export interface SyncAppOptions {
   config: Config
@@ -24,6 +34,14 @@ export interface SyncAppOptions {
   store: DocumentStore
   /** Rejects if the database is unreachable or not migrated. Drives /readyz. */
   checkDatabase: () => Promise<void>
+  /** The public keys that verify tickets. In production: fetched from Django and cached. */
+  ticketKeys: JWTVerifyGetKey
+  /** Where "someone's access changed" messages come from. In production: Redis. */
+  permissionEvents: PermissionEvents
+  /** Overridable so tests can control time. */
+  clock?: () => number
+  /** How often connections past their deadline are closed. */
+  sweepIntervalMs?: number
 }
 
 export interface SyncApp {
@@ -38,9 +56,9 @@ export interface SyncApp {
 }
 
 /**
- * Hocuspocus treats an EMPTY rejection from `onRequest` as "I already answered,
- * stop the hook chain". A rejection carrying a value is re-thrown inside Node's
- * HTTP handler, which can crash the process. Keep this quirk in one place.
+ * Hocuspocus treats an EMPTY rejection from a hook as "I already answered, stop the hook chain".
+ * A rejection carrying a value is re-thrown inside Node's HTTP handler, which can crash the
+ * process. Keep this quirk in one place.
  */
 function stopHookChain(): Promise<never> {
   // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
@@ -52,8 +70,33 @@ function clip(value: string, max = 80): string {
   return value.length > max ? `${value.slice(0, max)}…` : value
 }
 
-export function createSyncApp({ config, logger, store, checkDatabase }: SyncAppOptions): SyncApp {
+/** Answer a WebSocket handshake with a plain HTTP error and hang up. Nothing is upgraded. */
+function refuseUpgrade(
+  socket: Duplex,
+  status: number,
+  reason: string,
+  headers: Record<string, string> = {},
+): void {
+  const extra = Object.entries(headers)
+    .map(([name, value]) => `${name}: ${value}\r\n`)
+    .join('')
+  socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n${extra}\r\n`)
+}
+
+export function createSyncApp({
+  config,
+  logger,
+  store,
+  checkDatabase,
+  ticketKeys,
+  permissionEvents,
+  clock = Date.now,
+  sweepIntervalMs = 5_000,
+}: SyncAppOptions): SyncApp {
   const health: HealthState = { draining: false }
+  const allowedOrigins = new Set(config.allowedOrigins)
+  const upgradeLimiter = new RateLimiter(config.upgradeLimitPerMinute, 60_000, clock)
+  let timers: NodeJS.Timeout[] = []
 
   const checkDatabaseLogged = async (): Promise<void> => {
     try {
@@ -64,9 +107,29 @@ export function createSyncApp({ config, logger, store, checkDatabase }: SyncAppO
     }
   }
 
-  const server = new Server<ConnectionContext>({
+  /** A little randomness so a thousand connections made together do not all expire together. */
+  const newDeadline = (): number => clock() + config.maxConnectionAgeMs * (0.9 + Math.random() * 0.2)
+
+  // Documents whose last save failed. They are retried automatically and are never unloaded while
+  // they hold changes that exist nowhere else (see src/unsaved.ts for the gap this closes).
+  const unsaved: UnsavedDocuments = new UnsavedDocuments({
+    baseMs: config.saveRetry.baseMs,
+    maxMs: config.saveRetry.maxMs,
+    logger,
+    save: async (documentName, document) => {
+      await store.save(documentName, Y.encodeStateAsUpdate(document))
+    },
+    // A retry that finally worked bypassed Hocuspocus' own save-then-unload path, so release the
+    // document ourselves if nobody is connected (it re-checks that nothing is pending).
+    recovered: async (_documentName, document): Promise<void> => {
+      await server.hocuspocus.unloadDocument(document)
+    },
+  })
+
+  const server: Server<ConnectionContext> = new Server<ConnectionContext>({
     name: config.name,
     port: config.port,
+    ...(config.host === undefined ? {} : { address: config.host }),
     quiet: true, // we log through pino instead of Hocuspocus' start screen
     stopOnSignals: false, // index.ts owns signal handling so shutdown is logged and time-bounded
     debounce: config.storeDebounceMs,
@@ -78,21 +141,93 @@ export function createSyncApp({ config, logger, store, checkDatabase }: SyncAppO
       return stopHookChain()
     },
 
-    onAuthenticate({ documentName }) {
-      // Every mode: the name becomes a database key, so it must be a canonical UUID.
+    /**
+     * Runs BEFORE the WebSocket is established, on the raw HTTP upgrade request. The cheapest place
+     * to turn people away: no socket, no parsing, no auth work.
+     */
+    onUpgrade({ request, socket }) {
+      const address = clientAddress(request, config.trustedProxyCount)
+      const hit = upgradeLimiter.hit(address)
+      if (!hit.allowed) {
+        logger.warn({ address }, 'upgrade refused: too many connection attempts')
+        refuseUpgrade(socket as Duplex, 429, 'Too Many Requests', {
+          'Retry-After': String(hit.retryAfterSeconds),
+        })
+        return stopHookChain()
+      }
+
+      if (!isAllowedOrigin(request.headers.origin, allowedOrigins)) {
+        logger.warn(
+          { address, origin: clip(String(request.headers.origin ?? '(none)')) },
+          'upgrade refused: origin not allowed',
+        )
+        refuseUpgrade(socket as Duplex, 403, 'Forbidden')
+        return stopHookChain()
+      }
+      logger.debug({ address }, 'upgrade accepted')
+      return Promise.resolve()
+    },
+
+    async onAuthenticate({ documentName, token, connectionConfig }) {
+      logger.debug({ documentName: clip(documentName), hasToken: token !== '' }, 'authenticating connection')
+      // The name becomes a database key, so it must be a canonical UUID.
       if (!isDocumentId(documentName)) {
         logger.warn({ documentName: clip(documentName) }, 'connection rejected: invalid document id')
-        return Promise.reject(new ConnectionRejected(Forbidden))
+        throw new ConnectionRejected(Forbidden)
       }
 
-      // Deny by default. Real ticket verification arrives in Phase 2.
-      if (config.authMode === 'deny') {
-        logger.warn({ documentName }, 'connection rejected: authentication is not implemented yet')
-        return Promise.reject(new ConnectionRejected(Forbidden))
+      let ticket
+      try {
+        ticket = await verifyTicket(token, {
+          keys: ticketKeys,
+          issuer: config.ticket.issuer,
+          audience: config.ticket.audience,
+          documentId: documentName,
+        })
+      } catch (error) {
+        if (error instanceof TicketError && error.kind === 'unavailable') {
+          logger.error({ err: error.cause, documentName }, 'connection rejected: cannot reach the ticket keys')
+          throw new ConnectionRejected(UNAVAILABLE)
+        }
+        // Why it was invalid goes to the log (never the ticket itself); the client only learns "no".
+        logger.warn(
+          { documentName, reason: error instanceof TicketError ? String(error.cause) : 'unexpected' },
+          'connection rejected: ticket not accepted',
+        )
+        throw new ConnectionRejected(Forbidden)
       }
 
-      // dev-open: local development only (config refuses it when SYNC_ENV=production).
-      return Promise.resolve({ user: { id: 'anonymous', name: 'Anonymous' } })
+      // The role in the (signed) ticket is the ONLY thing that decides write access. Hocuspocus
+      // then drops every update from a read-only connection and answers "not applied".
+      connectionConfig.readOnly = !canWriteContent(ticket.role)
+      logger.debug(
+        { documentName, userId: ticket.userId, role: ticket.role, readOnly: connectionConfig.readOnly },
+        'connection authenticated',
+      )
+
+      const context: ConnectionContext = {
+        user: { id: ticket.userId, name: ticket.name },
+        role: ticket.role,
+        ticketId: ticket.id,
+        deadlineAt: newDeadline(),
+        flood: {
+          bucket: new TokenBucket(config.messageBurst, config.messageRatePerSecond, clock),
+          tripped: false,
+        },
+      }
+      return context
+    },
+
+    // Per message. If a connection sends faster than a person (or an honest client) ever would,
+    // hang up. We close the socket instead of throwing: a throw makes Hocuspocus print a stack
+    // trace per violation, which would itself be a log-flooding tool.
+    beforeHandleMessage({ context, connection, documentName }) {
+      if (!context.flood.bucket.take() && !context.flood.tripped) {
+        context.flood.tripped = true
+        logger.warn({ documentName, userId: context.user.id }, 'connection closed: message rate limit exceeded')
+        connection.webSocket.close(CLOSE_TOO_MANY_MESSAGES.code, CLOSE_TOO_MANY_MESSAGES.reason)
+      }
+      return Promise.resolve()
     },
 
     async onLoadDocument({ documentName }) {
@@ -112,13 +247,22 @@ export function createSyncApp({ config, logger, store, checkDatabase }: SyncAppO
     async onStoreDocument({ documentName, document }) {
       try {
         await store.save(documentName, Y.encodeStateAsUpdate(document))
+        unsaved.saved(documentName)
         logger.debug({ documentName }, 'document saved')
       } catch (err) {
-        // Re-throw: Hocuspocus then keeps the document in memory and retries, so no
-        // edits are lost. We only add a structured log line for it.
-        logger.error({ err, documentName }, 'failed to save document; it stays in memory and will be retried')
+        // Hocuspocus keeps the document in memory after this, but only until the next edit; if
+        // everyone leaves first it unloads the document unsaved. So we also hold it ourselves and
+        // retry by ourselves, and refuse to let it be unloaded until a save succeeds.
+        unsaved.failed(documentName, document)
+        logger.error({ err, documentName }, 'failed to save document; it is held in memory and retried')
         throw err
       }
+    },
+
+    // Vetoes unloading: a rejection from this hook cancels the unload. EMPTY, so Hocuspocus does
+    // not print an error for it.
+    beforeUnloadDocument({ documentName }): Promise<void> {
+      return unsaved.has(documentName) ? stopHookChain() : Promise.resolve()
     },
   })
 
@@ -128,10 +272,29 @@ export function createSyncApp({ config, logger, store, checkDatabase }: SyncAppO
     async start() {
       await server.listen()
       const { port } = server.address
-      logger.info({ port, authMode: config.authMode, env: config.env }, 'sync service listening')
-      if (config.authMode === 'dev-open') {
-        logger.warn('AUTH MODE dev-open: ANYONE can read and write ANY document. Local development only.')
-      }
+      logger.info({ port, name: config.name }, 'sync service listening')
+
+      await permissionEvents.start((event) => {
+        const closed = dropConnections(
+          server.hocuspocus,
+          event === 'all' ? 'all' : { documentId: event.documentId, userId: event.userId },
+        )
+        if (closed > 0) {
+          logger.info(
+            event === 'all' ? { closed } : { closed, documentName: event.documentId },
+            'access changed: connections closed so clients re-authenticate',
+          )
+        }
+      })
+
+      timers = [
+        setInterval(() => {
+          const closed = dropExpiredConnections(server.hocuspocus, clock())
+          if (closed > 0) logger.info({ closed }, 'connections reached their maximum age and were closed')
+        }, sweepIntervalMs),
+        setInterval(() => upgradeLimiter.sweep(), 60_000),
+      ]
+      for (const timer of timers) timer.unref()
       return port
     },
 
@@ -142,12 +305,17 @@ export function createSyncApp({ config, logger, store, checkDatabase }: SyncAppO
     async shutdown(reason = 'shutdown') {
       this.drain()
       logger.info({ reason }, 'shutting down')
+      for (const timer of timers) clearInterval(timer)
+      await permissionEvents.stop()
 
       let timer: NodeJS.Timeout | undefined
       const timeout = new Promise<'timeout'>((resolve) => {
         timer = setTimeout(() => resolve('timeout'), config.shutdownTimeoutMs)
       })
-      const closed = server.destroy().then(() => 'closed' as const)
+      const closed = unsaved
+        .flushAndRelease() // one last try for anything unsaved, then let the server unload it
+        .then(() => server.destroy())
+        .then(() => 'closed' as const)
 
       const outcome = await Promise.race([closed, timeout])
       clearTimeout(timer)

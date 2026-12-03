@@ -5,17 +5,33 @@ import { checkDatabase, createDocumentStore, type DocumentStore } from '../../sr
 import { createPool, type Pool } from '../../src/db/pool.js'
 import { createLogger } from '../../src/logger.js'
 import { createSyncApp, type SyncApp } from '../../src/server.js'
+import { createMemoryPermissionEvents } from './permission-events.js'
+import { issuer, TEST_ORIGIN } from './tickets.js'
+import type { PermissionEvent } from '../../src/permissions.js'
+import type { JWTVerifyGetKey } from 'jose'
 
-/** A valid configuration for tests. Fast save timing, dev-open auth, silent logs, ephemeral port. */
+/**
+ * A valid configuration for tests: fast save timing, silent logs, ephemeral port. The abuse
+ * limits are set very high so ordinary tests never trip them; tests about limits lower them.
+ */
 export function testConfig(overrides: Record<string, string> = {}): Config {
   const config = loadConfig({
     DATABASE_URL: inject('databaseUrl'),
-    SYNC_ENV: 'test',
-    SYNC_AUTH_MODE: 'dev-open',
-    SYNC_LOG_LEVEL: 'silent',
+    // Set TEST_LOG_LEVEL=warn (or debug) to see why the server refused or closed a connection.
+    // Bind to one explicit address. A wildcard bind can share an ephemeral port with another
+    // process's 127.0.0.1 listener on macOS, so parallel test workers could reach each other.
+    SYNC_HOST: '127.0.0.1',
+    SYNC_LOG_LEVEL: process.env.TEST_LOG_LEVEL ?? 'silent',
     SYNC_STORE_DEBOUNCE_MS: '50',
     SYNC_STORE_MAX_DEBOUNCE_MS: '200',
     SYNC_SHUTDOWN_TIMEOUT_MS: '5000',
+    // Never fetched or connected to: tests inject the keys and the permission events.
+    SYNC_TICKET_JWKS_URL: 'http://127.0.0.1:9/.well-known/jwks.json',
+    SYNC_REDIS_URL: 'redis://127.0.0.1:9',
+    SYNC_ALLOWED_ORIGINS: TEST_ORIGIN,
+    SYNC_UPGRADE_RATE_LIMIT_PER_MINUTE: '1000000',
+    SYNC_MESSAGE_RATE_PER_SECOND: '1000000',
+    SYNC_MESSAGE_BURST: '1000000',
     ...overrides,
   })
   // Port 0 asks the OS for a free port so parallel test files never collide.
@@ -29,6 +45,8 @@ export interface TestApp {
   /** The REAL store, even when the app was given a wrapped one. Use it to inspect what is persisted. */
   store: DocumentStore
   config: Config
+  /** Announce a permission change, as Django would through Redis. */
+  announce(event: PermissionEvent | 'all'): void
   /** Gracefully stop the server (flushing pending saves) and close the pool. */
   stop(): Promise<void>
 }
@@ -38,6 +56,11 @@ export interface TestAppOptions {
   checkDatabase?: () => Promise<void>
   /** Wrap the store the app uses, to inject failures. */
   wrapStore?: (real: DocumentStore) => DocumentStore
+  /** Trust a different key set than the shared test issuer (for example one that fails). */
+  ticketKeys?: JWTVerifyGetKey
+  /** Control time (maximum connection age). */
+  clock?: () => number
+  sweepIntervalMs?: number
 }
 
 export async function startTestApp(
@@ -48,11 +71,16 @@ export async function startTestApp(
   const logger = createLogger(config.logLevel)
   const pool = createPool(config, logger)
   const store = createDocumentStore(pool)
+  const permissions = createMemoryPermissionEvents()
   const app = createSyncApp({
     config,
     logger,
     store: options.wrapStore ? options.wrapStore(store) : store,
     checkDatabase: options.checkDatabase ?? (() => checkDatabase(pool)),
+    ticketKeys: options.ticketKeys ?? issuer.keys,
+    permissionEvents: permissions.events,
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.sweepIntervalMs ? { sweepIntervalMs: options.sweepIntervalMs } : {}),
   })
   const port = await app.start()
 
@@ -64,6 +92,7 @@ export async function startTestApp(
     pool,
     store,
     config,
+    announce: (event) => permissions.emit(event),
     // Idempotent: tests may stop an app explicitly and the cleanup hook stops it again.
     stop() {
       stopping ??= (async () => {

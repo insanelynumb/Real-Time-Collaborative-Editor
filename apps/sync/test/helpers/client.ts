@@ -1,13 +1,31 @@
+import { randomUUID } from 'node:crypto'
+
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider'
 import * as Y from 'yjs'
 import { WebSocket as NodeWebSocket } from 'ws'
 
+import type { Role } from '../../src/auth/ticket.js'
+import { issuer, TEST_ORIGIN } from './tickets.js'
+
+const SYNC_TIMEOUT_MS = 8_000
+
 /**
- * Inside a jsdom test environment the global WebSocket is Node's built-in client being handed
- * jsdom's `Event` class, which it rejects ("must be an instance of Event"). `ws` has no such
- * mismatch, so DOM-based tests give the provider that implementation instead.
+ * A WebSocket that sends the given `Origin` header (or none, if `origin` is null), like a browser
+ * on that page would. `ws` is used everywhere (not Node's built-in client) for two reasons: it
+ * lets a test choose the Origin, and inside a jsdom test environment the built-in client is
+ * handed jsdom's `Event` class, which it rejects ("must be an instance of Event").
  */
-const socketImplementation = 'document' in globalThis ? { WebSocketPolyfill: NodeWebSocket } : {}
+function socketSending(origin: string | null) {
+  return class extends NodeWebSocket {
+    constructor(address: string | URL, protocols?: string | string[]) {
+      super(address, protocols, origin === null ? {} : { headers: { Origin: origin } })
+      // Closing a `ws` socket that is still connecting raises an 'error' event; with no listener
+      // Node turns that into an uncaught exception that fails the whole test run. (A browser's
+      // WebSocket just closes quietly.) Tests destroy clients at arbitrary moments, so swallow it.
+      this.on('error', () => undefined)
+    }
+  }
+}
 
 export interface TestClient {
   ydoc: Y.Doc
@@ -16,6 +34,12 @@ export interface TestClient {
   synced: Promise<void>
   /** Resolves with the rejection reason if the server refuses this client. */
   rejected: Promise<string>
+  /** Resolves with the scope the server granted: 'read-write' or 'readonly'. */
+  authenticated: Promise<string>
+  /** How many times the WebSocket has been closed so far (by either side). */
+  disconnects(): number
+  /** Says what this client saw (so a flaky connect is diagnosable). */
+  trail(): string
   destroy(): void
 }
 
@@ -27,26 +51,62 @@ export interface ConnectOptions {
    * first connection attempt would exceed a test's timeout.
    */
   fastReconnect?: boolean
+  /** The role in the ticket the client presents. Default 'editor'. */
+  role?: Role
+  userId?: string
+  name?: string
+  /**
+   * Replace how the client obtains its ticket. By default it mints a fresh valid one on every
+   * (re)connect, exactly like the web app asks Django for a new ticket each time.
+   */
+  token?: () => Promise<string>
+  /** The Origin the browser would send. `null` sends none. Default: the allowed test origin. */
+  origin?: string | null
 }
 
 /** A real Hocuspocus provider talking to a real server over a real WebSocket. */
 export function connectClient(
   port: number,
   documentName: string,
-  { ydoc = new Y.Doc(), fastReconnect = true }: ConnectOptions = {},
+  {
+    ydoc = new Y.Doc(),
+    fastReconnect = true,
+    role = 'editor',
+    userId = `user-${randomUUID()}`,
+    name = 'Test User',
+    token,
+    origin = TEST_ORIGIN,
+  }: ConnectOptions = {},
 ): TestClient {
   let onSynced!: () => void
   let onRejected!: (reason: string) => void
-  const synced = new Promise<void>((resolve) => (onSynced = resolve))
+  let onAuthenticated!: (scope: string) => void
+  // `synced` fails (instead of hanging until the whole test times out) if the first sync takes
+  // implausibly long, and says what the client saw. A silent hang is undiagnosable.
+  let syncTimer: NodeJS.Timeout | undefined
+  const synced = new Promise<void>((resolve, reject) => {
+    onSynced = () => {
+      clearTimeout(syncTimer)
+      resolve()
+    }
+    syncTimer = setTimeout(
+      () => reject(new Error(`client did not sync within ${SYNC_TIMEOUT_MS}ms\n  client trail:\n  ${trail()}`)),
+      SYNC_TIMEOUT_MS,
+    )
+  })
+  synced.catch(() => undefined) // a test that never awaits it must not cause an unhandled rejection
   const rejected = new Promise<string>((resolve) => (onRejected = resolve))
+  const authenticated = new Promise<string>((resolve) => (onAuthenticated = resolve))
   const url = `ws://127.0.0.1:${port}`
+  const WebSocketPolyfill = socketSending(origin)
 
   const handlers = {
     name: documentName,
     document: ydoc,
-    token: 'test-token',
+    token: token ?? (() => issuer.mint({ documentId: documentName, role, userId, name })),
     onSynced: () => onSynced(),
     onAuthenticationFailed: ({ reason }: { reason: string }) => onRejected(reason),
+    onAuthenticated: ({ scope }: { scope: string }) => onAuthenticated(scope),
   }
 
   // A provider that is handed its own socket does NOT attach itself (only a provider that
@@ -61,20 +121,41 @@ export function connectClient(
         factor: 1.5,
         jitter: true,
         maxAttempts: 0, // never give up
-        ...socketImplementation,
+        WebSocketPolyfill,
       })
     : undefined
   const provider = new HocuspocusProvider(
-    socket ? { ...handlers, websocketProvider: socket } : { ...handlers, url, ...socketImplementation },
+    socket ? { ...handlers, websocketProvider: socket } : { ...handlers, url, ...{ WebSocketPolyfill } },
   )
   if (socket) provider.attach()
+
+  let disconnects = 0
+  const websocket = provider.configuration.websocketProvider
+  websocket.on('disconnect', () => (disconnects += 1))
+
+  const startedAt = Date.now()
+  const events: string[] = []
+  const note = (text: string) => events.push(`+${Date.now() - startedAt}ms ${text}`)
+  websocket.on('status', ({ status }: { status: string }) => note(`socket ${status}`))
+  websocket.on('open', () => note('socket open'))
+  websocket.on('close', ({ event }: { event?: { code?: number; reason?: string } }) =>
+    note(`socket close ${event?.code ?? '?'} ${event?.reason ?? ''}`),
+  )
+  provider.on('authenticated', ({ scope }: { scope: string }) => note(`authenticated ${scope}`))
+  provider.on('authenticationFailed', ({ reason }: { reason: string }) => note(`auth failed: ${reason}`))
+  provider.on('synced', () => note('synced'))
+  const trail = () => `document ${documentName}\n    ${events.join('\n    ')}`
 
   return {
     ydoc,
     provider,
     synced,
     rejected,
+    authenticated,
+    disconnects: () => disconnects,
+    trail,
     destroy() {
+      clearTimeout(syncTimer)
       provider.destroy()
       socket?.destroy()
       ydoc.destroy()

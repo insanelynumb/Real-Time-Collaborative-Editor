@@ -14,7 +14,10 @@ Rules of the road:
 | [0003](0003-hocuspocus-sync-server-django-control-plane.md) | Hocuspocus as sync server; Django stays as the control plane | Accepted |
 | [0004](0004-monorepo-and-toolchain.md) | Monorepo layout and toolchain choices | Accepted |
 | [0005](0005-document-persistence.md) | One merge-safe Yjs state row per document; sync service owns its schema | Accepted |
-| [0006](0006-auth-deny-by-default-dev-open.md) | Deny connections by default; `dev-open` is development-only | Accepted |
+| [0006](0006-auth-deny-by-default-dev-open.md) | Deny connections by default; `dev-open` is development-only | Superseded by 0008 |
+| [0007](0007-accounts-sessions-same-origin-api.md) | Accounts: Django auth with email + password, session cookies, one same-origin API | Accepted |
+| [0008](0008-signed-websocket-tickets.md) | Short-lived signed tickets (EdDSA JWT + JWKS) authorise WebSocket connections | Accepted |
+| [0009](0009-authorization-and-enforcement.md) | Roles, link access, and which component enforces which rule | Accepted |
 
 ## Template
 

@@ -10,8 +10,10 @@ would otherwise silently fall behind (the services then run on safe-but-unhelpfu
 Safe to run repeatedly.
 """
 
+import base64
 import re
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +27,22 @@ def new_secret() -> str:
     # token_urlsafe only emits [A-Za-z0-9_-], so the value is safe in .env files and cannot be
     # mangled by Docker Compose's `$` interpolation.
     return secrets.token_urlsafe(64)
+
+
+def new_signing_seed() -> str:
+    """32 random bytes, base64url without padding: the seed of the Ed25519 ticket-signing key.
+
+    Done by hand so this script keeps needing nothing but the standard library. Django derives
+    the actual key pair from the seed.
+    """
+    return base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+
+
+# Variables whose `change-me` placeholder is replaced by a freshly generated value.
+GENERATED: dict[str, Callable[[], str]] = {
+    "DJANGO_SECRET_KEY": new_secret,
+    "TICKET_SIGNING_SEED": new_signing_seed,
+}
 
 
 def parse_entries(text: str) -> list[tuple[str, list[str]]]:
@@ -49,8 +67,10 @@ def sync_env(example: Path = EXAMPLE, target: Path = TARGET) -> list[str]:
     example_text = example.read_text()
 
     if not target.exists():
-        placeholder = f"DJANGO_SECRET_KEY={PLACEHOLDER}"
-        target.write_text(example_text.replace(placeholder, f"DJANGO_SECRET_KEY={new_secret()}"))
+        text = example_text
+        for key, generate in GENERATED.items():
+            text = text.replace(f"{key}={PLACEHOLDER}", f"{key}={generate()}")
+        target.write_text(text)
         target.chmod(0o600)
         return [key for key, _ in parse_entries(example_text)]
 
@@ -61,8 +81,9 @@ def sync_env(example: Path = EXAMPLE, target: Path = TARGET) -> list[str]:
     for key, lines in parse_entries(example_text):
         if key in present:
             continue
-        if key == "DJANGO_SECRET_KEY":
-            lines = [line.replace(PLACEHOLDER, new_secret()) for line in lines]
+        if key in GENERATED:
+            value = GENERATED[key]()
+            lines = [line.replace(f"{key}={PLACEHOLDER}", f"{key}={value}") for line in lines]
         additions.extend(["", *lines])
         added.append(key)
 
@@ -76,7 +97,7 @@ def main() -> int:
     existed = TARGET.exists()
     added = sync_env()
     if not existed:
-        print("Created .env with a new DJANGO_SECRET_KEY (file mode 600).")
+        print("Created .env with a new DJANGO_SECRET_KEY and TICKET_SIGNING_SEED (file mode 600).")
     elif added:
         print(f".env already existed. Added {len(added)} missing variable(s): {', '.join(added)}")
         print("Existing values were not changed. Review the additions.")

@@ -24,10 +24,12 @@ COPY . .
 ENV PATH="/app/.venv/bin:$PATH"
 
 # Collect static files at build time. The placeholder values only satisfy settings
-# validation; nothing is connected to during collectstatic.
+# validation; nothing is connected to during collectstatic, and the (all-zero) signing seed is never
+# used to sign anything and never ends up in the image's environment.
 RUN DJANGO_SECRET_KEY=build-only \
     DATABASE_URL=postgres://build:build@localhost/build \
     REDIS_URL=redis://localhost:6379 \
+    TICKET_SIGNING_SEED=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \
     python manage.py collectstatic --noinput
 
 USER app

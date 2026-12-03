@@ -34,3 +34,10 @@ Verified against `@hocuspocus/server` 4.9.0 while building Phase 0:
 - **The Redis extension propagates updates between instances but does not persist, and does not reduce CPU**: every instance handles every message. The recommended way to scale load is independent instances with documents routed by id.
 - **`Server.destroy()` resolves only after every document unloads.** A failing store hook keeps a document in memory and retries, so a persistent database outage could hang shutdown. We bound shutdown with our own timeout.
 - Two runtimes to operate, and server and provider versions must be upgraded together.
+
+## Update, Phase 2 (2026-11-27)
+
+Ticket verification replaced the deny-all hook; the design and its trade-offs are in [ADR 0008](0008-signed-websocket-tickets.md) and [ADR 0009](0009-authorization-and-enforcement.md). Two more Hocuspocus facts were verified while building it:
+
+- **A server-side `connection.close()` does not close the WebSocket**: it sends a per-document "closed" message and the client stays idle. To make a client reconnect (and fetch a fresh ticket) the socket itself must be closed.
+- **Throwing from `beforeHandleMessage` prints a stack trace per violation** (Hocuspocus logs it with `console.error` regardless of the message), so the per-connection flood limit closes the socket instead of throwing.

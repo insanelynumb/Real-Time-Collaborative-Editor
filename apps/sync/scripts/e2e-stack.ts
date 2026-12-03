@@ -1,0 +1,290 @@
+/**
+ * End-to-end check of the WHOLE stack, the way a browser uses it: nginx -> Django (accounts,
+ * documents, tickets) and Hocuspocus (live sync), with real cookies, real CSRF tokens, real
+ * signed tickets, real WebSockets and real Redis permission events. Nothing is mocked.
+ *
+ * Run against a running stack:   make e2e        (or: pnpm --filter @collab/sync run e2e)
+ *
+ *   E2E_WEB_URL    where the web app (and its /api proxy) is served   default http://localhost:5173
+ *   E2E_SYNC_URL   the sync service's WebSocket URL                   default ws://localhost:1234
+ *
+ * It creates throwaway accounts and documents. Registration is rate limited per address (10 an
+ * hour); `make reset-limits` clears the counters on a development machine.
+ */
+import { randomUUID } from 'node:crypto'
+
+import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider'
+import { WebSocket as NodeWebSocket } from 'ws'
+import * as Y from 'yjs'
+
+const WEB = process.env.E2E_WEB_URL ?? 'http://localhost:5173'
+const SYNC = process.env.E2E_SYNC_URL ?? 'ws://localhost:1234'
+const ORIGIN = new URL(WEB).origin
+const PASSWORD = `e2e-${randomUUID()}`
+
+// --- tiny test harness ------------------------------------------------------------------------
+
+let failures = 0
+function check(name: string, ok: boolean, detail = ''): void {
+  console.log(`${ok ? '  ✓' : '  ✗'} ${name}${ok ? '' : detail === '' ? '' : `  (${detail})`}`)
+  if (!ok) failures += 1
+}
+function step(title: string): void {
+  console.log(`\n${title}`)
+}
+async function waitFor(predicate: () => boolean, message: string, timeoutMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  console.log(`    (timed out waiting for ${message})`)
+  return false
+}
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// --- a browser-like HTTP session: cookies + CSRF ---------------------------------------------
+
+interface Reply {
+  status: number
+  json: unknown
+}
+
+/** Read `value.a.b.c` from untyped JSON, giving `undefined` instead of throwing if any step is missing. */
+function at(value: unknown, ...path: string[]): unknown {
+  let current = value
+  for (const key of path) {
+    if (typeof current !== 'object' || current === null) return undefined
+    current = (current as Record<string, unknown>)[key]
+  }
+  return current
+}
+
+class Session {
+  private readonly cookies = new Map<string, string>()
+
+  async request(method: string, path: string, body?: unknown): Promise<Reply> {
+    if (method !== 'GET' && !this.cookies.has('csrftoken')) await this.request('GET', '/api/auth/csrf')
+
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    if (this.cookies.size > 0) headers.Cookie = [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; ')
+    const csrf = this.cookies.get('csrftoken')
+    if (method !== 'GET' && csrf !== undefined) headers['X-CSRFToken'] = csrf
+
+    const response = await fetch(`${WEB}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? null : JSON.stringify(body),
+    })
+    for (const setCookie of response.headers.getSetCookie()) {
+      const pair = setCookie.split(';')[0] ?? ''
+      const at = pair.indexOf('=')
+      const name = pair.slice(0, at)
+      const value = pair.slice(at + 1)
+      if (value === '') this.cookies.delete(name)
+      else this.cookies.set(name, value)
+    }
+    const text = await response.text()
+    return { status: response.status, json: text === '' ? null : (JSON.parse(text) as unknown) }
+  }
+
+  async registerAndLogin(name: string): Promise<{ id: string; email: string }> {
+    const email = `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@example.com`
+    const reply = await this.request('POST', '/api/auth/register', { email, password: PASSWORD, display_name: name })
+    if (reply.status !== 201) throw new Error(`could not register ${name}: ${reply.status} ${JSON.stringify(reply.json)}`)
+    return { id: String(at(reply.json, 'id')), email }
+  }
+}
+
+// --- a browser-like sync client ----------------------------------------------------------------
+
+function socketSending(origin: string | null) {
+  return class extends NodeWebSocket {
+    constructor(address: string | URL, protocols?: string | string[]) {
+      super(address, protocols, origin === null ? {} : { headers: { Origin: origin } })
+      this.on('error', () => undefined)
+    }
+  }
+}
+
+interface Client {
+  ydoc: Y.Doc
+  scope: () => string | undefined
+  rejected: () => string | undefined
+  synced: () => boolean
+  disconnects: () => number
+  tickets: () => number
+  destroy: () => void
+}
+
+function open(
+  documentId: string,
+  token: () => Promise<string>,
+  { origin = ORIGIN }: { origin?: string | null } = {},
+): Client {
+  const ydoc = new Y.Doc()
+  let scope: string | undefined
+  let rejected: string | undefined
+  let synced = false
+  let disconnects = 0
+  let tickets = 0
+  const socket = new HocuspocusProviderWebsocket({
+    url: SYNC,
+    delay: 50,
+    minDelay: 20,
+    maxDelay: 500,
+    factor: 1.5,
+    jitter: true,
+    maxAttempts: 0,
+    WebSocketPolyfill: socketSending(origin),
+  })
+  socket.on('disconnect', () => (disconnects += 1))
+  const provider = new HocuspocusProvider({
+    websocketProvider: socket,
+    name: documentId,
+    document: ydoc,
+    token: () => {
+      tickets += 1
+      return token()
+    },
+    onAuthenticated: ({ scope: granted }) => {
+      scope = granted
+      rejected = undefined
+    },
+    onAuthenticationFailed: ({ reason }) => (rejected = reason),
+    onSynced: ({ state }) => {
+      if (state) synced = true
+    },
+  })
+  provider.attach()
+  return {
+    ydoc,
+    scope: () => scope,
+    rejected: () => rejected,
+    synced: () => synced,
+    disconnects: () => disconnects,
+    tickets: () => tickets,
+    destroy() {
+      provider.destroy()
+      socket.destroy()
+      ydoc.destroy()
+    },
+  }
+}
+
+const ticketFrom = (session: Session, documentId: string) => async () => {
+  const reply = await session.request('POST', `/api/documents/${documentId}/ticket`)
+  if (reply.status !== 200) throw new Error(`ticket refused: ${reply.status}`)
+  return String(at(reply.json, 'ticket'))
+}
+
+/** Try a raw WebSocket handshake and report the HTTP status the server answered with. */
+function handshake(origin: string | null): Promise<number> {
+  return new Promise((resolve) => {
+    const socket = new NodeWebSocket(SYNC, origin === null ? {} : { headers: { Origin: origin } })
+    socket.on('open', () => {
+      socket.close()
+      resolve(101)
+    })
+    socket.on('unexpected-response', (_request, response) => {
+      resolve(response.statusCode ?? 0)
+      response.destroy()
+    })
+    socket.on('error', () => resolve(0))
+  })
+}
+
+// --- the scenario ------------------------------------------------------------------------------
+
+const clients: Client[] = []
+const track = (client: Client) => {
+  clients.push(client)
+  return client
+}
+
+try {
+  step('1. Accounts and documents')
+  const alice = new Session()
+  const bob = new Session()
+  const aliceUser = await alice.registerAndLogin('Alice')
+  const bobUser = await bob.registerAndLogin('Bob')
+  check('both accounts were created and signed in', aliceUser.id !== '' && bobUser.id !== '')
+  check('/api/auth/me reports the signed-in user', at((await alice.request('GET', '/api/auth/me')).json, 'user', 'email') === aliceUser.email)
+
+  const created = await alice.request('POST', '/api/documents', { title: 'E2E plan' })
+  const documentId = String(at(created.json, 'id'))
+  check('Alice created a document and owns it', created.status === 201 && at(created.json, 'role') === 'owner')
+  check('a stranger (Bob) is refused the document and its ticket', (await bob.request('GET', `/api/documents/${documentId}`)).status === 403 && (await bob.request('POST', `/api/documents/${documentId}/ticket`)).status === 403)
+  check('a signed-out visitor is told to sign in', (await new Session().request('GET', `/api/documents/${documentId}`)).status === 401)
+
+  step('2. The owner edits live')
+  const aliceClient = track(open(documentId, ticketFrom(alice, documentId)))
+  check('Alice connects with a signed ticket and syncs', await waitFor(() => aliceClient.synced(), 'Alice to sync'))
+  check('Alice was granted read-write', aliceClient.scope() === 'read-write')
+  aliceClient.ydoc.getMap('probe').set('from-alice', 1)
+
+  step('3. Connections are refused without a valid ticket or origin')
+  const forged = track(open(documentId, () => Promise.resolve('not.a.ticket')))
+  check('a made-up ticket is rejected as Forbidden', await waitFor(() => forged.rejected() === 'Forbidden', 'a rejection'))
+  const otherDocument = String(at((await alice.request('POST', '/api/documents', { title: 'Another' })).json, 'id'))
+  const wrongDocument = track(open(documentId, ticketFrom(alice, otherDocument)))
+  check('a real ticket for a DIFFERENT document is rejected', await waitFor(() => wrongDocument.rejected() === 'Forbidden', 'a rejection'))
+  check('a page on another site (wrong Origin) is refused with 403', (await handshake('https://evil.example')) === 403)
+  check('a client with no Origin header is refused with 403', (await handshake(null)) === 403)
+  check('the real web origin is accepted', (await handshake(ORIGIN)) === 101)
+
+  step('4. A viewer can read but never write')
+  const added = await alice.request('POST', `/api/documents/${documentId}/members`, { email: bobUser.email, role: 'viewer' })
+  check('Alice added Bob as a viewer', added.status === 200)
+  const bobClient = track(open(documentId, ticketFrom(bob, documentId)))
+  check('Bob connects and syncs', await waitFor(() => bobClient.synced(), 'Bob to sync'))
+  check('Bob was granted READ-ONLY by the server', bobClient.scope() === 'readonly')
+  check('Bob sees what Alice wrote', await waitFor(() => bobClient.ydoc.getMap('probe').get('from-alice') === 1, 'Alice\'s edit'))
+  bobClient.ydoc.getMap('probe').set('hacked', true)
+  await pause(600)
+  check('Bob\'s tampered write never reaches Alice', aliceClient.ydoc.getMap('probe').get('hacked') === undefined)
+
+  step('5. Changing a role takes effect immediately, without anyone reloading')
+  const ticketsBefore = bobClient.tickets()
+  const disconnectsBefore = bobClient.disconnects()
+  await alice.request('PATCH', `/api/documents/${documentId}/members/${bobUser.id}`, { role: 'editor' })
+  check('Bob\'s connection was dropped by the permission event', await waitFor(() => bobClient.disconnects() > disconnectsBefore, 'Bob to be disconnected'))
+  check('Bob reconnected with a FRESH ticket', await waitFor(() => bobClient.tickets() > ticketsBefore, 'a new ticket'))
+  check('and now has read-write', await waitFor(() => bobClient.scope() === 'read-write', 'read-write scope'))
+  bobClient.ydoc.getMap('probe').set('from-bob', 2)
+  check('Bob\'s edit now reaches Alice', await waitFor(() => aliceClient.ydoc.getMap('probe').get('from-bob') === 2, 'Bob\'s edit'))
+
+  step('6. Removing someone shuts them out immediately')
+  const aliceDisconnects = aliceClient.disconnects()
+  await alice.request('DELETE', `/api/documents/${documentId}/members/${bobUser.id}`)
+  check('Bob is told his access is gone (his new ticket is refused)', await waitFor(() => (bobClient.rejected() ?? '').includes('403'), 'Bob to be refused'))
+  check('Alice, who did nothing wrong, was not disconnected', aliceClient.disconnects() === aliceDisconnects)
+
+  step('7. "Anyone with the link" works without an account, and can be switched off')
+  const visitor = new Session()
+  check('a visitor cannot get a ticket while link access is off', (await visitor.request('POST', `/api/documents/${documentId}/ticket`)).status === 401)
+  await alice.request('PATCH', `/api/documents/${documentId}`, { link_access: 'view' })
+  const visitorClient = track(open(documentId, ticketFrom(visitor, documentId)))
+  check('a visitor with the link connects', await waitFor(() => visitorClient.synced(), 'the visitor to sync'))
+  check('as a read-only viewer', visitorClient.scope() === 'readonly')
+  check('and sees Alice\'s text', await waitFor(() => visitorClient.ydoc.getMap('probe').get('from-alice') === 1, 'the text'))
+  const visitorDisconnects = visitorClient.disconnects()
+  await alice.request('PATCH', `/api/documents/${documentId}`, { link_access: 'none' })
+  check('switching link access off drops the visitor at once', await waitFor(() => visitorClient.disconnects() > visitorDisconnects, 'the visitor to be dropped'))
+  check('and they cannot come back', await waitFor(() => (visitorClient.rejected() ?? '').includes('401'), 'the visitor to be refused'))
+
+  step('8. Deleting a document disconnects everyone')
+  const beforeDelete = aliceClient.disconnects()
+  check('the owner deletes it', (await alice.request('DELETE', `/api/documents/${documentId}`)).status === 204)
+  check('Alice\'s own connection is closed', await waitFor(() => aliceClient.disconnects() > beforeDelete, 'Alice to be disconnected'))
+  check('and it is gone for everyone', (await alice.request('GET', `/api/documents/${documentId}`)).status === 404)
+} catch (error) {
+  failures += 1
+  console.error('\nUnexpected failure:', error)
+} finally {
+  for (const client of clients) client.destroy()
+}
+
+console.log(failures === 0 ? '\nAll end-to-end checks passed.' : `\n${failures} check(s) FAILED.`)
+process.exit(failures === 0 ? 0 : 1)
