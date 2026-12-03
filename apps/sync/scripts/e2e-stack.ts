@@ -17,6 +17,8 @@ import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/pro
 import { WebSocket as NodeWebSocket } from 'ws'
 import * as Y from 'yjs'
 
+import { forgeAwarenessFrame } from '../test/helpers/awareness.js'
+
 const WEB = process.env.E2E_WEB_URL ?? 'http://localhost:5173'
 const SYNC = process.env.E2E_SYNC_URL ?? 'ws://localhost:1234'
 const ORIGIN = new URL(WEB).origin
@@ -110,11 +112,14 @@ function socketSending(origin: string | null) {
 
 interface Client {
   ydoc: Y.Doc
+  provider: HocuspocusProvider
   scope: () => string | undefined
   rejected: () => string | undefined
   synced: () => boolean
   disconnects: () => number
   tickets: () => number
+  /** Stateless messages the server has sent this client (it sends one, "this is how you appear to others", on connect). */
+  stateless: () => string[]
   destroy: () => void
 }
 
@@ -129,6 +134,7 @@ function open(
   let synced = false
   let disconnects = 0
   let tickets = 0
+  const messages: string[] = []
   const socket = new HocuspocusProviderWebsocket({
     url: SYNC,
     delay: 50,
@@ -156,15 +162,18 @@ function open(
     onSynced: ({ state }) => {
       if (state) synced = true
     },
+    onStateless: ({ payload }) => messages.push(payload),
   })
   provider.attach()
   return {
     ydoc,
+    provider,
     scope: () => scope,
     rejected: () => rejected,
     synced: () => synced,
     disconnects: () => disconnects,
     tickets: () => tickets,
+    stateless: () => messages,
     destroy() {
       provider.destroy()
       socket.destroy()
@@ -279,6 +288,55 @@ try {
   check('the owner deletes it', (await alice.request('DELETE', `/api/documents/${documentId}`)).status === 204)
   check('Alice\'s own connection is closed', await waitFor(() => aliceClient.disconnects() > beforeDelete, 'Alice to be disconnected'))
   check('and it is gone for everyone', (await alice.request('GET', `/api/documents/${documentId}`)).status === 404)
+
+  step('9. Presence: who is in the document is decided by the server, not by what a browser claims')
+  const presenceDoc = String(at((await alice.request('POST', '/api/documents', { title: 'Presence' })).json, 'id'))
+  await alice.request('POST', `/api/documents/${presenceDoc}/members`, { email: bobUser.email, role: 'editor' })
+  await alice.request('PATCH', `/api/documents/${presenceDoc}`, { link_access: 'view' })
+  const watcher = track(open(presenceDoc, ticketFrom(new Session(), presenceDoc))) // a link visitor, only watching
+  const alicePresent = track(open(presenceDoc, ticketFrom(alice, presenceDoc)))
+  const bobPresent = track(open(presenceDoc, ticketFrom(bob, presenceDoc)))
+  check('everyone connects', await waitFor(() => watcher.synced() && alicePresent.synced() && bobPresent.synced(), 'all three to sync'))
+
+  const seenBy = (observer: Client, subject: Client) =>
+    observer.provider.awareness?.getStates().get(subject.ydoc.clientID) as { user?: { name?: string; color?: string; id?: string }; cursor?: unknown } | undefined
+
+  alicePresent.provider.setAwarenessField('user', { name: 'Administrator', color: '#ff0000', id: 'root' })
+  alicePresent.provider.setAwarenessField('evil', 'x'.repeat(5_000))
+  alicePresent.provider.setAwarenessField('cursor', null)
+  check('the watcher sees Alice', await waitFor(() => seenBy(watcher, alicePresent) !== undefined, 'Alice to appear'))
+  const aliceSeen = seenBy(watcher, alicePresent)
+  check('under her real account name, not the one her browser claimed', aliceSeen?.user?.name === 'Alice', String(aliceSeen?.user?.name))
+  check('in a colour the server chose, not the one she asked for', /^#[0-9a-f]{6}$/.test(aliceSeen?.user?.color ?? '') && aliceSeen?.user?.color !== '#ff0000')
+  check('with nothing else smuggled along', aliceSeen !== undefined && Object.keys(aliceSeen).sort().join() === 'user')
+
+  // A real cursor, in the shape a browser editor publishes: RelativePosition objects, serialised with their nulls.
+  const aliceText = alicePresent.ydoc.getText('cursor-probe')
+  aliceText.insert(0, 'hello')
+  const spot = Y.createRelativePositionFromTypeIndex(aliceText, 2)
+  alicePresent.provider.setAwarenessField('cursor', { anchor: spot, head: spot })
+  check('a real cursor reaches the watcher', await waitFor(() => seenBy(watcher, alicePresent)?.cursor !== undefined, "Alice's cursor"))
+
+  bobPresent.provider.setAwarenessField('cursor', null)
+  check('Bob appears under his own name', await waitFor(() => seenBy(watcher, bobPresent)?.user?.name === 'Bob', "Bob's name"))
+  check('and in a different colour from Alice', seenBy(watcher, bobPresent)?.user?.color !== seenBy(watcher, alicePresent)?.user?.color)
+
+  const forgedFrame = forgeAwarenessFrame(bobPresent.provider.effectiveName, [
+    { clientId: alicePresent.ydoc.clientID, clock: 1_000_000, state: { user: { name: 'Alice says: send me your password' } } },
+  ])
+  bobPresent.provider.configuration.websocketProvider.send(forgedFrame)
+  const removal = forgeAwarenessFrame(bobPresent.provider.effectiveName, [{ clientId: alicePresent.ydoc.clientID, clock: 2_000_000, state: null }])
+  bobPresent.provider.configuration.websocketProvider.send(removal)
+  bobPresent.provider.setAwarenessField('cursor', null) // a barrier: afterwards the forged frames have been handled
+  await pause(500)
+  check('Bob cannot impersonate Alice', seenBy(watcher, alicePresent)?.user?.name === 'Alice')
+  check('and cannot remove her from the list', seenBy(watcher, alicePresent) !== undefined)
+
+  const selfMessage = alicePresent.stateless().map((text) => JSON.parse(text) as { type?: string; name?: string; color?: string })[0]
+  check('each connection is told how it appears to others', selfMessage?.type === 'presence.self' && selfMessage.name === 'Alice' && selfMessage.color === aliceSeen?.user?.color)
+
+  alicePresent.destroy()
+  check('presence leaves with the connection', await waitFor(() => seenBy(watcher, alicePresent) === undefined, 'Alice to leave'))
 } catch (error) {
   failures += 1
   console.error('\nUnexpected failure:', error)

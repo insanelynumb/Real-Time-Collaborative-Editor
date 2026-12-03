@@ -37,6 +37,10 @@ export class FakeApi {
   private queued = new Map<string, Reply[]>()
   /** Set to make the NEXT call (whatever it is) fail the way a dead network does. */
   failNextWithNetworkError = false
+  /** While true, EVERY call fails the way a dead network does (the device is offline). */
+  offline = false
+  /** While true, every call is answered 502, as the web server's proxy does when the API container is down. */
+  proxyDown = false
   /** Make the next request to "METHOD /api/path" fail like a dead network, once. */
   private failures = new Set<string>()
 
@@ -82,9 +86,12 @@ export class FakeApi {
     const csrfHeader = headers.get('X-CSRFToken')
     this.calls.push({ method, path, body, csrfHeader })
 
-    if (this.failNextWithNetworkError || this.failures.delete(`${method} ${path}`)) {
+    if (this.offline || this.failNextWithNetworkError || this.failures.delete(`${method} ${path}`)) {
       this.failNextWithNetworkError = false
       return Promise.reject(new TypeError('Failed to fetch'))
+    }
+    if (this.proxyDown) {
+      return Promise.resolve(new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'Content-Type': 'text/html' } }))
     }
 
     const queued = this.queued.get(`${method} ${path}`)?.shift()

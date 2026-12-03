@@ -1,16 +1,48 @@
 import react from '@vitejs/plugin-react'
+import { VitePWA } from 'vite-plugin-pwa'
 import { loadEnv } from 'vite'
 import { defineConfig } from 'vitest/config'
 
 // https://vite.dev/config/
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   // The repository's single .env. `loadEnv` with an empty prefix also reads variables that are NOT
   // VITE_-prefixed; they are only used here, in this Node-side config, never sent to the browser.
   const env = loadEnv(mode, '../..', '')
   const apiPort = env.API_PORT ?? '8010'
 
   return {
-    plugins: [react()],
+    plugins: [
+      react(),
+      // The SERVICE WORKER (src/main.tsx registers it). Its only job is to keep the app's own files
+      // (index.html, the JavaScript and CSS bundles) in the browser, so the app can START with no
+      // network, which a saved copy of the document alone cannot do. Built only for production: in
+      // development, a worker that serves old files is a trap.
+      //
+      // What it must NOT do is as important:
+      //  - It never caches or answers anything under /api: those are personal and live (every one is
+      //    `Cache-Control: no-store`), and a stale answer would be a wrong answer. `runtimeCaching` is
+      //    empty and /api is denied as a navigation fallback, so the worker is a pure pass-through there.
+      //  - It does not touch the WebSocket (workers cannot intercept those).
+      //  - It does not reload the page when a new version arrives (`injectRegister: false`: we register it
+      //    ourselves). The new files are used from the next visit; an editor is not yanked from under someone typing.
+      command === 'build' &&
+        VitePWA({
+          injectRegister: false,
+          manifest: false, // this is not an installable app
+          workbox: {
+            globPatterns: ['**/*.{html,js,css}'],
+            navigateFallback: '/index.html',
+            navigateFallbackDenylist: [/^\/api\//],
+            cleanupOutdatedCaches: true,
+            runtimeCaching: [],
+            // A new worker takes over at once instead of waiting for every tab to close, so a fixed
+            // release reaches someone who keeps one tab open all week. It never reloads the page:
+            // files already running keep running, and the new ones are used from the next visit.
+            skipWaiting: true,
+            clientsClaim: true,
+          },
+        }),
+    ],
     // Vite only exposes variables prefixed VITE_ to the browser; everything else in that file
     // (secret key, database URL) stays server-side.
     envDir: '../..',

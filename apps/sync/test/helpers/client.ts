@@ -62,6 +62,10 @@ export interface ConnectOptions {
   token?: () => Promise<string>
   /** The Origin the browser would send. `null` sends none. Default: the allowed test origin. */
   origin?: string | null
+  /** Called with every stateless message the server sends this client. */
+  onStateless?: (payload: string) => void
+  /** Batch outgoing messages into windows of this many ms (what the web app does). Default: send each one at once. */
+  flushDelay?: number
 }
 
 /** A real Hocuspocus provider talking to a real server over a real WebSocket. */
@@ -76,6 +80,8 @@ export function connectClient(
     name = 'Test User',
     token,
     origin = TEST_ORIGIN,
+    onStateless,
+    flushDelay,
   }: ConnectOptions = {},
 ): TestClient {
   let onSynced!: () => void
@@ -107,6 +113,8 @@ export function connectClient(
     onSynced: () => onSynced(),
     onAuthenticationFailed: ({ reason }: { reason: string }) => onRejected(reason),
     onAuthenticated: ({ scope }: { scope: string }) => onAuthenticated(scope),
+    ...(onStateless ? { onStateless: ({ payload }: { payload: string }) => onStateless(payload) } : {}),
+    ...(flushDelay === undefined ? {} : { flushDelay }),
   }
 
   // A provider that is handed its own socket does NOT attach itself (only a provider that

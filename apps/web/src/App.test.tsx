@@ -1,12 +1,16 @@
+import { COLLAB_FIELD } from '@collab/editor-schema'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { MemoryRouter, useLocation } from 'react-router'
-import type * as Y from 'yjs'
+import { IndexeddbPersistence } from 'y-indexeddb'
+import type { Awareness } from 'y-protocols/awareness'
+import * as Y from 'yjs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App from './App.tsx'
+import { cacheDocument, cacheMe, listCachedDocuments, localDatabaseName, noteLocalCopy, readCachedDocument, readCachedMe } from './offline/localStore.ts'
 import { FRIEND, FakeApi, OWNER, apiError } from './test/fakeApi.ts'
 
 // The real provider is exercised against a real server by the sync service's tests (and in a real
@@ -15,6 +19,7 @@ interface FakeProviderConfig {
   url: string
   name: string
   document: Y.Doc
+  flushDelay?: number
   token: () => Promise<string>
   onStatus: (data: { status: 'connecting' | 'connected' | 'disconnected' }) => void
   onSynced: (data: { state: boolean }) => void
@@ -25,22 +30,40 @@ interface FakeProviderConfig {
 interface FakeProvider {
   config: FakeProviderConfig
   destroyed: boolean
+  awareness: Awareness
+  emit: (event: string, payload: unknown) => void
 }
 const fake = vi.hoisted(() => ({ instances: [] as FakeProvider[] }))
 
-vi.mock('@hocuspocus/provider', () => ({
-  HocuspocusProvider: class {
-    config: FakeProviderConfig
-    destroyed = false
-    constructor(config: FakeProviderConfig) {
-      this.config = config
-      fake.instances.push(this)
-    }
-    destroy() {
-      this.destroyed = true
-    }
-  },
-}))
+vi.mock('@hocuspocus/provider', async () => {
+  const { Awareness: RealAwareness } = await import('y-protocols/awareness')
+  return {
+    HocuspocusProvider: class {
+      config: FakeProviderConfig
+      destroyed = false
+      awareness: Awareness
+      private listeners = new Map<string, Set<(payload: unknown) => void>>()
+      constructor(config: FakeProviderConfig) {
+        this.config = config
+        this.awareness = new RealAwareness(config.document)
+        fake.instances.push(this)
+      }
+      on(event: string, listener: (payload: unknown) => void) {
+        this.listeners.set(event, (this.listeners.get(event) ?? new Set()).add(listener))
+      }
+      off(event: string, listener: (payload: unknown) => void) {
+        this.listeners.get(event)?.delete(listener)
+      }
+      emit(event: string, payload: unknown) {
+        for (const listener of this.listeners.get(event) ?? []) listener(payload)
+      }
+      destroy() {
+        this.destroyed = true
+        this.awareness.destroy()
+      }
+    },
+  }
+})
 
 const DOC = '92238aaf-14af-4afd-b598-b6fba615ae83'
 let api: FakeApi
@@ -409,7 +432,8 @@ describe('opening a document: connecting', () => {
     expect(screen.getByText('Syncing…')).toBeInTheDocument()
 
     emit(() => live().config.onStatus({ status: 'disconnected' }))
-    expect(screen.getByText(/held in this tab/i)).toBeInTheDocument()
+    // The owner is signed in, so a copy is being saved on this device (fake IndexedDB in tests).
+    expect(await screen.findByText(/saved on this device/i)).toBeInTheDocument()
     expect(editor()).toBeInTheDocument() // the editor stays on screen while offline
 
     emit(() => {
@@ -417,6 +441,16 @@ describe('opening a document: connecting', () => {
       live().config.onUnsyncedChanges({ number: 0 })
     })
     expect(screen.getByText('All changes synced')).toBeInTheDocument()
+  })
+
+  it('does not claim offline edits are saved on the device when the device cannot keep a copy', async () => {
+    vi.stubGlobal('indexedDB', undefined)
+    await openAs('owner', 'read-write')
+
+    emit(() => live().config.onStatus({ status: 'disconnected' }))
+
+    expect(await screen.findByText(/held in this tab/i)).toBeInTheDocument()
+    expect(screen.queryByText(/saved on this device/i)).not.toBeInTheDocument()
   })
 
   it('closes the connection when the page is left', async () => {
@@ -586,9 +620,22 @@ describe('when access is lost or cannot be checked', () => {
     emit(() => live().config.onAuthenticationFailed({ reason: 'Failed to get token during sendToken(): ApiError' }))
 
     const banner = await screen.findByText(/You were signed out/)
-    expect(banner.closest('p')).toHaveTextContent('Your text is safe in this tab')
+    await waitFor(() => expect(banner.closest('p')).toHaveTextContent('Your changes are saved on this device'))
     expect(within(banner.closest('p')!).getByRole('link')).toHaveAttribute('href', `/login?next=${encodeURIComponent(`/d/${DOC}`)}`)
     expect(editor()).toBeInTheDocument() // the user's work is still on screen
+  })
+
+  it('only claims the text is safe in this tab, not on the device, when the device cannot keep a copy', async () => {
+    vi.stubGlobal('indexedDB', undefined) // a browser with no storage for us
+    await openAs('editor', 'read-write')
+    api.once(`POST /api/documents/${DOC}/ticket`, apiError(401, 'login_required', 'You need to sign in.'))
+
+    await live().config.token().catch(() => undefined)
+    emit(() => live().config.onAuthenticationFailed({ reason: 'Failed to get token during sendToken(): ApiError' }))
+
+    const banner = await screen.findByText(/You were signed out/)
+    expect(banner.closest('p')).toHaveTextContent('Your text is safe in this tab')
+    expect(banner.closest('p')).not.toHaveTextContent('saved on this device')
   })
 
   it('keeps the text and offers to retry when the access check could not be reached', async () => {
@@ -782,5 +829,404 @@ describe('copy link', () => {
     await user.click(screen.getByRole('button', { name: 'Copy link' }))
 
     expect(await screen.findByText(/could not copy/i)).toBeInTheDocument()
+  })
+})
+
+describe('presence: who else is here', () => {
+  const peopleList = () => screen.getByRole('list', { name: 'People in this document' })
+  const somebody = (id: string, name: string, color = '#0f766e') => ({ user: { id, name, color } })
+
+  /** Make another client appear in (or change in) the provider's awareness, as the server relays it. */
+  const remote = (clientId: number, state: unknown) =>
+    emit(() => {
+      const awareness = live().awareness
+      // A remote update arrives through the awareness protocol; setting meta + states is what applying one does.
+      awareness.meta.set(clientId, { clock: (awareness.meta.get(clientId)?.clock ?? 0) + 1, lastUpdated: Date.now() })
+      if (state === null) awareness.states.delete(clientId)
+      else awareness.states.set(clientId, state as Record<string, unknown>)
+      awareness.emit('change', [{ added: [clientId], updated: [], removed: [] }, 'test'])
+    })
+
+  it('batches outgoing messages, so holding a key down cannot trip the server’s flood limit', async () => {
+    await openAs('owner')
+
+    expect(live().config.flushDelay).toBe(100)
+  })
+
+  it('shows the person themselves, and everyone else in the colour their cursor uses', async () => {
+    await openAs('owner')
+    remote(101, somebody('p-ada', 'Ada Lovelace', '#b91c1c'))
+    remote(102, somebody('p-bob', 'Bob', '#1d4ed8'))
+
+    const items = within(peopleList()).getAllByRole('listitem')
+    expect(items.map((item) => item.textContent)).toEqual(['YouYou', 'ALAda Lovelace', 'BBob'])
+    expect(items[1]).toHaveStyle({ backgroundColor: '#b91c1c' })
+  })
+
+  it('lists one person once even when they have two tabs open', async () => {
+    await openAs('owner')
+    remote(101, somebody('p-ada', 'Ada'))
+    remote(102, somebody('p-ada', 'Ada'))
+
+    expect(within(peopleList()).getAllByRole('listitem')).toHaveLength(2) // You + Ada
+  })
+
+  it('removes a person when they leave', async () => {
+    await openAs('owner')
+    remote(101, somebody('p-ada', 'Ada'))
+    expect(within(peopleList()).getByText('Ada')).toBeInTheDocument()
+
+    remote(101, null)
+
+    expect(within(peopleList()).queryByText('Ada')).not.toBeInTheDocument()
+  })
+
+  it('shows this tab in the colour the server gave it, once the server says', async () => {
+    await openAs('owner')
+    const you = () => within(peopleList()).getAllByRole('listitem')[0] as HTMLElement
+    expect(you()).not.toHaveStyle({ backgroundColor: '#be185d' })
+
+    emit(() => live().emit('stateless', { payload: JSON.stringify({ type: 'presence.self', id: 'p-me', name: 'Alice', color: '#be185d' }) }))
+
+    expect(you()).toHaveStyle({ backgroundColor: '#be185d' })
+    expect(within(peopleList()).getByText('You (Alice)')).toBeInTheDocument()
+  })
+
+  it('does not show this person’s own other tab as a second person', async () => {
+    await openAs('owner')
+    emit(() => live().emit('stateless', { payload: JSON.stringify({ type: 'presence.self', id: 'p-me', name: 'Alice', color: '#be185d' }) }))
+    remote(103, somebody('p-me', 'Alice', '#be185d'))
+
+    expect(within(peopleList()).getAllByRole('listitem')).toHaveLength(1)
+  })
+
+  it('collapses a crowd into a count instead of overflowing the header', async () => {
+    await openAs('owner')
+    for (let n = 0; n < 8; n += 1) remote(200 + n, somebody(`p-${n}`, `Person ${n}`))
+
+    const items = within(peopleList()).getAllByRole('listitem')
+    expect(items).toHaveLength(7) // You, five people, "+3"
+    expect(items[6]).toHaveTextContent('+3')
+  })
+
+  it('ignores a presence update that is not valid, rather than showing it', async () => {
+    await openAs('owner')
+    remote(101, somebody('p-evil', 'Eve', 'red; position: fixed'))
+    remote(102, { cursor: null })
+    remote(103, somebody('p-ok', 'Ok'))
+
+    expect(within(peopleList()).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['YouYou', 'OOk'])
+  })
+
+  it('is shown to read-only viewers too', async () => {
+    await openAs('viewer', 'readonly')
+
+    expect(peopleList()).toBeInTheDocument()
+  })
+
+  it('is gone with the document once access is lost', async () => {
+    await openAs('viewer', 'readonly')
+    emit(() => live().config.onAuthenticationFailed({ reason: 'Forbidden' }))
+
+    await screen.findByRole('heading', { name: /do not have access/i })
+    expect(screen.queryByRole('list', { name: 'People in this document' })).not.toBeInTheDocument()
+  })
+})
+
+describe('working without a connection', () => {
+  const databaseNames = async () => (await indexedDB.databases()).map((database) => database.name)
+
+  /** A document someone has used before: saved on this device (with `text`), and its title and role remembered. */
+  async function seedDevice(user = OWNER, text = 'Draft from last time', documentId = DOC) {
+    const ydoc = new Y.Doc()
+    const paragraph = new Y.XmlElement('paragraph')
+    paragraph.insert(0, [new Y.XmlText(text)])
+    ydoc.getXmlFragment(COLLAB_FIELD).insert(0, [paragraph])
+    const persistence = new IndexeddbPersistence(localDatabaseName(user.id, documentId), ydoc)
+    await persistence.whenSynced
+    await persistence.destroy()
+    noteLocalCopy(user.id, documentId)
+    cacheMe(user)
+    cacheDocument(user.id, {
+      id: documentId,
+      title: 'Saved plan',
+      role: 'editor',
+      link_access: 'none',
+      owner_name: 'Olive Owner',
+      created_at: '2026-01-02T03:04:05Z',
+      updated_at: '2026-01-02T03:04:05Z',
+    })
+  }
+
+  // ---- remembering what was opened -------------------------------------------------------------
+
+  it('remembers who is signed in, and each document’s title and role, as they are opened', async () => {
+    await openAs('editor', 'read-write')
+
+    expect(readCachedMe()).toEqual(OWNER)
+    expect(readCachedDocument(OWNER.id, DOC)).toMatchObject({ id: DOC, title: 'Plan', role: 'editor' })
+  })
+
+  it('saves the document on the device as it is edited, for signed-in people', async () => {
+    await openAs('editor', 'read-write')
+
+    await waitFor(async () => expect(await databaseNames()).toContain(localDatabaseName(OWNER.id, DOC)))
+  })
+
+  it('keeps nothing on the device for a visitor who is not signed in (there is no account to erase it with)', async () => {
+    api.user = null
+    api.addDocument({ id: DOC, title: 'Shared by link', role: 'viewer', link_access: 'view' })
+    renderApp(`/d/${DOC}`)
+    await waitFor(() => expect(fake.instances).toHaveLength(1))
+    emit(() => {
+      live().config.onStatus({ status: 'connected' })
+      live().config.onAuthenticated({ scope: 'readonly' })
+      live().config.onSynced({ state: true })
+    })
+    await screen.findByRole('textbox', { name: 'Document' })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    expect(await databaseNames()).toEqual([])
+    expect(readCachedMe()).toBeNull()
+    expect(listCachedDocuments(OWNER.id)).toEqual([])
+  })
+
+  // ---- opening with no connection --------------------------------------------------------------
+
+  it('opens a document used before, straight from the device, with the network down', async () => {
+    await seedDevice()
+    api.offline = true
+    renderApp(`/d/${DOC}`)
+
+    expect(await screen.findByText('Draft from last time')).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Document' })).toBeInTheDocument()
+    expect(await screen.findByText(/copy saved on this device/i)).toBeInTheDocument() // and says it is the saved copy
+    expect(screen.getByDisplayValue('Saved plan')).toBeInTheDocument() // the remembered title, editable: the remembered role is editor
+  })
+
+  it('also opens it when the web server is up but the API behind it is down (502)', async () => {
+    await seedDevice()
+    api.proxyDown = true
+    renderApp(`/d/${DOC}`)
+
+    expect(await screen.findByText('Draft from last time')).toBeInTheDocument()
+  })
+
+  it('says offline changes are saved on this device, and that nothing is "synced" yet', async () => {
+    await seedDevice()
+    api.offline = true
+    renderApp(`/d/${DOC}`)
+    await screen.findByText('Draft from last time')
+    emit(() => live().config.onStatus({ status: 'disconnected' }))
+
+    expect(await screen.findByText(/Offline\. Your changes are saved on this device/)).toBeInTheDocument()
+    expect(screen.queryByText('All changes synced')).not.toBeInTheDocument()
+  })
+
+  it('does not open a document that was never saved on the device: that needs the connection', async () => {
+    cacheMe(OWNER) // known person, but this document was never opened here
+    api.offline = true
+    renderApp(`/d/${DOC}`)
+
+    expect(await screen.findByRole('heading', { name: /could not open this document right now/i })).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Document' })).not.toBeInTheDocument()
+  })
+
+  it('does not open anything for someone who has never signed in on this device', async () => {
+    api.offline = true
+    renderApp(`/d/${DOC}`)
+
+    expect(await screen.findByRole('heading', { name: /could not open this document right now/i })).toBeInTheDocument()
+  })
+
+  it('refreshes the title and role from the server when the connection comes back', async () => {
+    await seedDevice()
+    api.offline = true
+    api.addDocument({ id: DOC, title: 'Renamed on the server', role: 'editor' })
+    renderApp(`/d/${DOC}`)
+    await screen.findByText('Draft from last time')
+
+    api.offline = false
+    window.dispatchEvent(new Event('online'))
+
+    await waitFor(() => expect(screen.queryByText(/copy saved on this device/i)).not.toBeInTheDocument())
+    expect(readCachedDocument(OWNER.id, DOC)?.title).toBe('Renamed on the server')
+  })
+
+  // ---- the server's definite answers are never papered over by the saved copy ------------------
+
+  it.each([
+    [403, 'no_access', /do not have access/i],
+    [404, 'not_found', /this document does not exist/i],
+  ])('a definite %i is not replaced by the saved copy, and the saved copy is erased', async (status, code, heading) => {
+    await seedDevice()
+    api.once(`GET /api/documents/${DOC}`, apiError(status, code, 'No.'))
+    api.user = OWNER
+    renderApp(`/d/${DOC}`)
+
+    expect(await screen.findByRole('heading', { name: heading })).toBeInTheDocument()
+    expect(screen.queryByText('Draft from last time')).not.toBeInTheDocument()
+    await waitFor(async () => expect(await databaseNames()).toEqual([]))
+    expect(readCachedDocument(OWNER.id, DOC)).toBeNull()
+  })
+
+  it('a 401 (not signed in) is not replaced by the saved copy, but the saved copy is KEPT for when they sign in again', async () => {
+    await seedDevice()
+    api.user = null
+    api.addDocument({ id: DOC, role: 'editor' })
+    api.once(`GET /api/documents/${DOC}`, apiError(401, 'login_required', 'Sign in.'))
+    renderApp(`/d/${DOC}`)
+
+    expect(await screen.findByRole('heading', { name: /sign in to open this document/i })).toBeInTheDocument()
+    expect(screen.queryByText('Draft from last time')).not.toBeInTheDocument()
+    expect(await databaseNames()).toEqual([localDatabaseName(OWNER.id, DOC)])
+  })
+
+  it('erases the saved copy when the sync service later refuses the connection for good', async () => {
+    await seedDevice()
+    api.user = OWNER
+    api.addDocument({ id: DOC, title: 'Saved plan', role: 'editor' })
+    renderApp(`/d/${DOC}`)
+    await waitFor(() => expect(fake.instances).toHaveLength(1))
+    await screen.findByText('Draft from last time')
+
+    emit(() => live().config.onAuthenticationFailed({ reason: 'Forbidden' }))
+
+    await screen.findByRole('heading', { name: /do not have access/i })
+    await waitFor(async () => expect(await databaseNames()).toEqual([]))
+  })
+
+  // ---- the dashboard ---------------------------------------------------------------------------
+
+  it('lists the documents saved on the device when the server cannot be reached, and cannot create or delete', async () => {
+    await seedDevice()
+    api.offline = true
+    renderApp('/')
+
+    expect(await screen.findByRole('link', { name: 'Saved plan' })).toBeInTheDocument()
+    expect(screen.getByText(/these are the documents saved on this device/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'New document' })).toBeDisabled()
+  })
+
+  it('says so when nothing is saved on the device yet', async () => {
+    cacheMe(OWNER)
+    api.offline = true
+    renderApp('/')
+
+    expect(await screen.findByText(/Nothing is saved on this device yet/)).toBeInTheDocument()
+  })
+
+  // ---- signing out and in ----------------------------------------------------------------------
+
+  it('signing out erases everything saved on the device', async () => {
+    const user = userEvent.setup()
+    await seedDevice()
+    api.user = OWNER
+    renderApp('/')
+    await user.click(await screen.findByRole('button', { name: 'Sign out' }))
+
+    await screen.findByRole('heading', { name: 'Sign in' }) // wherever exactly: /login or /login?next=%2F
+    expect(await databaseNames()).toEqual([])
+    expect(readCachedMe()).toBeNull()
+    expect(listCachedDocuments(OWNER.id)).toEqual([])
+    expect(Object.keys(window.localStorage).filter((key) => key.startsWith('collab:'))).toEqual([])
+  })
+
+  it('signing out erases the device even when the server cannot be reached, and says it could not end the session', async () => {
+    const user = userEvent.setup()
+    await seedDevice()
+    api.user = OWNER
+    renderApp('/')
+    const signOut = await screen.findByRole('button', { name: 'Sign out' })
+    api.offline = true // from here on the API cannot be reached
+
+    await user.click(signOut)
+
+    expect(await screen.findByText(/Could not sign out/)).toBeInTheDocument()
+    expect(await databaseNames()).toEqual([]) // the device was cleaned first, whatever the network did
+    expect(readCachedMe()).toBeNull()
+    expect(path()).toBe('/') // still here: the server session was not ended, and the page says so
+  })
+
+  it('asks before signing out while offline, because unsynced changes would be erased', async () => {
+    const user = userEvent.setup()
+    await seedDevice()
+    api.user = OWNER
+    renderApp('/')
+    const signOut = await screen.findByRole('button', { name: 'Sign out' })
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+
+    await user.click(signOut)
+
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/not synced yet|have not synced/))
+    expect(await databaseNames()).toEqual([localDatabaseName(OWNER.id, DOC)]) // declined: nothing erased
+    expect(api.callsTo('POST', '/api/auth/logout')).toHaveLength(0)
+  })
+
+  it('signing in as a different person erases what the previous person left on the device', async () => {
+    const user = userEvent.setup()
+    await seedDevice(OWNER)
+    api.user = null
+    renderApp('/login')
+    await user.type(await screen.findByLabelText('Email'), FRIEND.email)
+    await user.type(screen.getByLabelText('Password'), 'correct horse battery')
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+
+    await waitFor(async () => expect(await databaseNames()).toEqual([]))
+    expect(readCachedDocument(OWNER.id, DOC)).toBeNull()
+    expect(readCachedMe()).toEqual(FRIEND)
+  })
+
+  it('an explicit "nobody is signed in" from the server forgets who it was, but keeps the saved copies', async () => {
+    await seedDevice()
+    api.user = null
+    renderApp('/')
+
+    await screen.findByRole('heading', { name: 'Sign in' })
+    expect(readCachedMe()).toBeNull()
+    expect(await databaseNames()).toEqual([localDatabaseName(OWNER.id, DOC)]) // an expired session must not destroy unsynced edits
+  })
+
+  // ---- demoted while offline -------------------------------------------------------------------
+
+  it('tells someone who was demoted while offline that changes made on this device were not accepted', async () => {
+    const user = userEvent.setup()
+    const reload = vi.fn()
+    vi.stubGlobal('location', { href: 'http://localhost/', reload })
+    await seedDevice()
+    api.addDocument({ id: DOC, title: 'Saved plan', role: 'viewer' })
+    api.user = OWNER
+    renderApp(`/d/${DOC}`)
+    await waitFor(() => expect(fake.instances).toHaveLength(1))
+    await screen.findByText('Draft from last time')
+    emit(() => {
+      live().config.onStatus({ status: 'connected' })
+      live().config.onAuthenticated({ scope: 'readonly' })
+      live().config.onSynced({ state: true })
+      live().config.onUnsyncedChanges({ number: 1 }) // what the provider reports when the server refuses edits
+    })
+
+    const banner = await screen.findByText(/could not be saved, because you can no longer edit/i)
+    await user.click(within(banner.closest('p')!).getByRole('button', { name: /discard them and reload/i }))
+
+    await waitFor(() => expect(reload).toHaveBeenCalled())
+    expect(await databaseNames()).toEqual([])
+  })
+
+  it('does not show that warning to an editor whose changes are being accepted', async () => {
+    await seedDevice()
+    api.user = OWNER
+    api.addDocument({ id: DOC, title: 'Saved plan', role: 'editor' })
+    renderApp(`/d/${DOC}`)
+    await waitFor(() => expect(fake.instances).toHaveLength(1))
+    await screen.findByText('Draft from last time')
+    emit(() => {
+      live().config.onAuthenticated({ scope: 'read-write' })
+      live().config.onSynced({ state: true })
+      live().config.onUnsyncedChanges({ number: 1 })
+    })
+
+    expect(screen.queryByText(/could not be saved, because you can no longer edit/i)).not.toBeInTheDocument()
   })
 })

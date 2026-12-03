@@ -18,6 +18,8 @@ Rules of the road:
 | [0007](0007-accounts-sessions-same-origin-api.md) | Accounts: Django auth with email + password, session cookies, one same-origin API | Accepted |
 | [0008](0008-signed-websocket-tickets.md) | Short-lived signed tickets (EdDSA JWT + JWKS) authorise WebSocket connections | Accepted |
 | [0009](0009-authorization-and-enforcement.md) | Roles, link access, and which component enforces which rule | Accepted |
+| [0010](0010-presence-server-decides-identity.md) | Presence: the server decides who is shown and what a cursor may say | Accepted |
+| [0011](0011-offline-copy-on-device.md) | Working offline: a copy on the device, when it is erased, and the service worker | Accepted |
 
 ## Template
 

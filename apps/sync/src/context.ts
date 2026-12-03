@@ -14,4 +14,10 @@ export interface ConnectionContext {
   deadlineAt: number
   /** Per-connection message-rate state. */
   flood: { bucket: TokenBucket; tripped: boolean }
+  /**
+   * How this person appears to others (see presence.ts). `name` and `id` come from the signed
+   * ticket; `color` is chosen when the connection first publishes presence, because it depends on
+   * which colours the other people in the document already have.
+   */
+  presence: { id: string; name: string; color: string | undefined; warned: boolean }
 }

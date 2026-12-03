@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { Link, useNavigate } from 'react-router'
 
 import { describeError } from '../api/describe.ts'
@@ -11,6 +12,17 @@ export function DashboardPage() {
   const remove = useDeleteDocument()
   const navigate = useNavigate()
 
+  const list = documents.data?.documents
+  // The server could not be reached, so this is what is saved on this device.
+  const offline = documents.data?.fromCache === true
+  const refetch = documents.refetch
+  useEffect(() => {
+    if (!offline) return
+    const back = () => void refetch()
+    window.addEventListener('online', back)
+    return () => window.removeEventListener('online', back)
+  }, [offline, refetch])
+
   const createNew = () => create.mutate(undefined, { onSuccess: (document) => void navigate(`/d/${document.id}`) })
 
   const confirmDelete = (id: string, title: string) => {
@@ -20,13 +32,20 @@ export function DashboardPage() {
   return (
     <>
       <AppHeader>
-        <button type="button" className="button primary" disabled={create.isPending} onClick={createNew}>
+        <button type="button" className="button primary" disabled={create.isPending || offline} onClick={createNew}>
           {create.isPending ? 'Creating…' : 'New document'}
         </button>
       </AppHeader>
 
       <main className="page">
         <h1>Your documents</h1>
+
+        {offline && (
+          <p className="banner banner-info" role="status">
+            The server cannot be reached, so these are the documents saved on this device. You can open and edit them;
+            changes sync when the connection returns. Creating and deleting documents needs a connection.
+          </p>
+        )}
 
         {create.isError && (
           <p className="form-error" role="alert">
@@ -50,13 +69,17 @@ export function DashboardPage() {
           </div>
         )}
 
-        {documents.isSuccess && documents.data.length === 0 && (
-          <p className="empty">You have no documents yet. Create one to get started.</p>
+        {list !== undefined && list.length === 0 && (
+          <p className="empty">
+            {offline
+              ? 'Nothing is saved on this device yet. Open a document while you are online to make it available offline.'
+              : 'You have no documents yet. Create one to get started.'}
+          </p>
         )}
 
-        {documents.isSuccess && documents.data.length > 0 && (
+        {list !== undefined && list.length > 0 && (
           <ul className="doc-list">
-            {documents.data.map((document) => (
+            {list.map((document) => (
               <li key={document.id} className="doc-row">
                 <div className="doc-main">
                   <Link to={`/d/${document.id}`} className="doc-title">
@@ -73,7 +96,7 @@ export function DashboardPage() {
                     type="button"
                     className="button danger"
                     aria-label={`Delete ${document.title}`}
-                    disabled={remove.isPending}
+                    disabled={remove.isPending || offline}
                     onClick={() => confirmDelete(document.id, document.title)}
                   >
                     Delete

@@ -19,8 +19,10 @@ The browser holds a CRDT copy of the document (a Yjs `Y.Doc`). The editor (Tipta
 │  └─ Tiptap editor                                        built    │
 │      ├─ ProseMirror (schema from @collab/editor-schema)  built    │
 │      ├─ y-tiptap binding ⇄ Y.Doc                         built    │
-│      ├─ y-indexeddb (offline copy)                      Phase 3   │
-│      └─ HocuspocusProvider (sync: built; awareness: Phase 3)      │
+│      ├─ y-indexeddb (a copy on this device)              built    │
+│      ├─ CollaborationCaret (cursors) + who is here       built    │
+│      └─ HocuspocusProvider (sync + awareness)            built    │
+│ Service worker: app starts with no network               built    │
 └───────┬───────────────────────────────────────┬───────────────────┘
  HTTPS  │ same origin: nginx (or the Vite       │ WSS, token = a 60 s ticket
  /api   │ dev proxy) forwards /api to Django    │ fetched fresh on every connect
@@ -34,6 +36,8 @@ Django API (control plane)  built       Sync service (data plane)  built
     jwks.json                            retries failed saves, loads/stores
   publishes "access changed" to Redis    documents, graceful shutdown
   Phase 3: comments, history             owns its schema + migrations
+                                         rewrites every presence update
+                                         (who/where: server decides)
         │   ▲                                    │  ▲
         │   └──── JWKS (public key) ─────────────┘  │ subscribes to
         │                                            │ "access changed"
@@ -59,12 +63,12 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 |---|---|
 | Users, login, sessions (built) | Live `Y.Doc` per open document (built) |
 | Document list, titles (built) | Merging and broadcasting updates (built) |
-| Sharing, roles, link settings (built); invites by email (not built: needs email) | Presence and cursors (awareness) (Phase 3) |
+| Sharing, roles, link settings (built); invites by email (not built: needs email) | Presence: rewrites every cursor / "who is here" update so the server decides name, colour and ownership (built, [ADR 0010](adr/0010-presence-server-decides-identity.md)) |
 | Comment threads, notifications (Phase 3) | Debounced persistence, retry of failed saves (built) |
 | Issuing WebSocket tickets, publishing the key set (built) | Ticket verification, Origin check, read-only enforcement (built) |
 | Export, search, audit log (Phase 3 and later) | Close connections on permission change (built) |
 
-## 5. What exists today (Phase 2)
+## 5. What exists today (Phase 3A)
 
 | Piece | State |
 |---|---|
@@ -79,12 +83,15 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 | Read-only enforced **by the sync service**; Origin required on the WebSocket upgrade; per-IP upgrade limit; per-connection message-flood limit | built |
 | Changing access takes effect at once: Django publishes on Redis, sync nodes close the affected sockets; a maximum connection age is the backstop | built |
 | Web app: login, register, dashboard, sharing dialog, role-aware editor, clear pages for "sign in", "no access", "not found", "unavailable"; a strict Content-Security-Policy | built |
+| **Presence** (Phase 3A): other people's cursors and selections, in the colour the server chose, and a "who is here" list; the server rewrites every update, refuses impersonation, blanking-out and junk, and tells each connection how it appears ([ADR 0010](adr/0010-presence-server-decides-identity.md)) | built |
+| **Offline** (Phase 3A): a signed-in person's documents are saved on the device (IndexedDB), edits made offline survive a closed tab and sync when the connection returns, a document used before opens with no connection, and a service worker lets the app itself start with no network. Sign out erases everything saved on the device ([ADR 0011](adr/0011-offline-copy-on-device.md)) | built |
 | Legacy Quill data imported (`make import-legacy`), then given an owner (`make adopt-document`) | built |
 | `GET /healthz`, `GET /readyz` on the API (Postgres + Redis) and the sync service (Postgres, fails while draining) | built |
-| End-to-end script against the running stack (`make e2e`, 35 checks) | built |
-| CI: lint, type-check, tests (sync and API against real Postgres and Redis), migrations check, Django deploy checklist, container smoke test, e2e | built (not yet run on GitHub) |
+| End-to-end script against the running stack (`make e2e`, 47 checks) | built |
+| CI: lint, type-check, tests (sync and API against real Postgres and Redis), migrations check, Django deploy checklist, container smoke test (including the service worker), e2e | built (not yet run on GitHub) |
 | Email verification, password reset, change password, inviting people who have no account | not built (needs outgoing email) |
-| Offline persistence in the browser, presence/cursors, version history, comments, export | Phase 3 |
+| Version history, export | Phase 3B |
+| Comments | Phase 3C |
 | Compaction of stored state, multi-node routing, load tests | Phase 4 |
 
 ## 6. Key flows
@@ -101,9 +108,11 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 
 **A save fails.** If Postgres rejects a save, the document stays in memory and `UnsavedDocuments` retries it on its own with exponential backoff (1 s up to 30 s, with jitter). While it is unsaved the server refuses to unload it, even if every client leaves. When a save succeeds it is released. At shutdown the server makes one last attempt.
 
-**Offline, then back (Phase 3 adds the browser copy).** Editing continues locally. On reconnect the client gets a fresh ticket and the handshake exchanges state vectors, so each side receives only what it missed. Until Phase 3, the offline edits live only in the open tab.
+**Offline, then back.** Editing continues locally and, for a signed-in person, every change is also saved in IndexedDB on the device (one database per account and document). Closing the tab loses nothing. Opening the document again with no connection works: the service worker starts the app, the identity and the document's title and role come from the saved records (only because the server could not be *reached*; a definite 401/403/404 is never overridden), and the editor shows the saved content. On reconnect the client gets a fresh ticket and the handshake exchanges state vectors, so each side receives only what it missed, including everything typed offline. If the person was demoted meanwhile, the server drops those edits and the page says so. See [ADR 0011](adr/0011-offline-copy-on-device.md).
 
-**Restore a version (Phase 3).** Restoring is a *new forward edit* that replaces the content with the old content, not an overwrite, so every client sees it and the previous state stays recoverable.
+**Who is here.** Each browser publishes its cursor as awareness. The sync service rewrites every update before relaying it: name, colour and id come from the signed ticket, only a strictly validated cursor survives, and a connection may only publish or remove client ids it owns. It also tells each connection how it appears to others (`presence.self`). Batching (`flushDelay: 100`) keeps a held-down key under the flood limit. See [ADR 0010](adr/0010-presence-server-decides-identity.md).
+
+**Restore a version (Phase 3B).** Restoring is a *new forward edit* that replaces the content with the old content, not an overwrite, so every client sees it and the previous state stays recoverable.
 
 **Rolling deploy.** SIGTERM → readiness fails → connections close → pending saves flush (bounded by a timeout) → exit. Clients reconnect elsewhere and re-sync.
 
@@ -114,7 +123,10 @@ Rows marked **verified** were exercised by automated tests and, where noted, a r
 | Failure | Effect | Why it is safe |
 |---|---|---|
 | Sync node crashes | Up to a few seconds of unsaved server state are lost | Clients keep full copies and re-send what the server lacks |
-| Sync server restarts mid-session | Browsers show "Offline… keep this tab open", stay editable, then reconnect automatically (about 5 s in testing) | **Verified.** Two tabs made *different* offline edits and both survived the merge. Until browser offline storage exists (Phase 3), edits live only in the open tab |
+| Sync server restarts mid-session | Browsers show "Offline. Your changes are saved on this device…", stay editable, then reconnect automatically (about 5 s in testing) | **Verified**, including in a real browser with the web server, API and sync service all stopped: the app started from the service worker, the document opened from the device, edits typed offline survived a reload, and after the services returned they synced and reached another person's open tab. If the device cannot keep a copy, the text says the changes are held only in this tab |
+| Device storage is unavailable, blocked, or deleted from under an open tab | Editing carries on; the status says changes are held only in this tab (unavailable), or saving to the device stops without an error (deleted) | Unit-tested against a stand-in for the storage library; "deleted while open" is also tested against the real one. A write over the device's quota fails silently (library behaviour) |
+| Someone is demoted or removed while offline | On reconnect the server refuses their edits; the page tells a demoted person that changes made on this device were not accepted and offers to discard them. A removed person's saved copy is erased | **Verified** against a real server (edits restored from the device are applied for an editor and refused for a viewer) |
+| A client floods presence or sends forged presence | Forged and surplus entries are dropped; a flood closes the socket | **Verified** over the live stack, including impersonation, removing someone else's presence, and junk fields |
 | Postgres down | Saves fail | **Verified.** The failed document is kept in memory and retried with backoff; it cannot be unloaded while unsaved, even if every client leaves; the shutdown flush tries once more |
 | Network partition between a client and the server | The client keeps editing; the provider reconnects by itself | **Verified** by a fuzz test that cuts and restores real connections (150 seeds) |
 | Redis down | Open sessions keep editing, but access changes are not pushed to sync nodes, and Django's login, registration, document creation and **ticket** endpoints fail with a server error, because their rate limiter needs Redis and fails closed (not covered by a test; `/readyz` reports it) | The connection-age limit bounds how stale a permission can be; on reconnect a node closes every connection so nothing stays stale. Failing closed means an outage cannot become an unlimited-password-guessing window; the cost is that reconnects cannot get tickets until Redis returns |
@@ -144,6 +156,13 @@ documents_document  (id uuid pk, title, owner_id -> accounts_user, link_access, 
 documents_membership(id, document_id -> documents_document, user_id -> accounts_user, role,
                      created_at)                   -- role: viewer | commenter | editor
                                                    -- UNIQUE (document_id, user_id)
+
+-- On the device (the browser), for signed-in people only: ADR 0011. Erased on sign out.
+IndexedDB     collab:v1:doc:<userId>:<documentId>   the Yjs updates of one document (y-indexeddb)
+localStorage  collab:v1:me                          who is signed in
+              collab:v1:doc-meta:<userId>:<documentId>   title, role, link setting (validated on read)
+              collab:v1:index, collab:v1:wipe       which copies exist; "an erase is under way"
+Cache Storage the app's own files (index.html, JS, CSS), kept by the service worker. Never /api.
 
 -- Planned
 comment_threads / comments / audit_log                                                     -- Phase 3

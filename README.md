@@ -2,7 +2,7 @@
 
 A collaborative rich-text editor where several people edit the same document at once and every edit merges: no overwriting, no lost work, even across disconnects. People sign in, own documents, share them with specific people or by link, and the server enforces who may read and who may write.
 
-> **Status: Phase 2 (identity and permissions) complete.** Accounts, per-document roles, link sharing, signed connection tickets and server-enforced read-only access are built on top of the Phase 1 CRDT core. Presence, browser offline storage, history and comments are next (Phase 3). See the [roadmap](#roadmap) and [Known limitations](#known-limitations).
+> **Status: Phase 3A (presence and offline) complete.** On top of the Phase 2 accounts, roles and signed tickets, people now see each other's cursors, and a signed-in person's documents are kept on their device so they can keep working (and reopen documents) with no connection. Version history and export are next (Phase 3B), then comments (Phase 3C). See the [roadmap](#roadmap) and [Known limitations](#known-limitations).
 
 ## What works today
 
@@ -10,9 +10,10 @@ A collaborative rich-text editor where several people edit the same document at 
 - **Documents you own.** A dashboard lists documents you own or have been given. Create, rename and delete them.
 - **Sharing.** Give a specific person (who already has an account) the role **viewer**, **commenter** or **editor**, or switch the document's link to **off / anyone can view / anyone can edit**. Changes apply **immediately**: someone you remove is cut off on the spot, someone you demote becomes read-only without reloading.
 - **Real-time editing.** Simultaneous edits to the same text merge; nothing is overwritten.
+- **Who is here.** Other people's cursors and selections appear in the text, labelled with their name, and a row of coloured initials shows who is in the document. The names and colours are decided by the **server**, so nobody can pose as someone else.
 - **Rich text.** Headings, bold/italic/underline, bullet and numbered lists, alignment, text and highlight colour, inline code, links (typed or pasted URLs become links).
 - **Durable.** Documents survive reloads, server restarts and database outages. If a save fails, the server keeps the document in memory and retries until it succeeds.
-- **Resilient.** If the connection drops you can keep typing; when it returns, offline edits from several people merge.
+- **Works offline.** For signed-in people, every document is also saved on the device. If the connection drops you can keep typing, even close the tab or restart the browser; when the connection returns, offline edits from several people merge. A document you have opened before **opens with no connection at all** (a service worker lets the app itself start), and the dashboard lists what is available offline. **Signing out erases everything saved on the device.**
 - The original Quill editor's data can be imported (`make import-legacy`) and given an owner (`make adopt-document`).
 
 ## How it works
@@ -91,7 +92,7 @@ make check       # lint + type-check + all tests: exactly what CI runs
 make test        # tests only
 make lint        # ruff + eslint
 make typecheck   # mypy (strict) + tsc
-make e2e         # 35 end-to-end checks against the RUNNING stack (run `make up` first)
+make e2e         # 47 end-to-end checks against the RUNNING stack (run `make up` first)
 ```
 
 The API and sync tests need Postgres and Redis (`make infra-up`; `make test-api` and `make test-sync` do it for you). Each test run creates and drops its own throwaway database. `make e2e` registers throwaway accounts, and registration is rate limited per address (10 an hour), so after several runs use `make reset-limits` (development only: it empties the API's Redis cache database).
@@ -130,6 +131,10 @@ The settings you are most likely to touch:
 
 **"Unavailable".** The sync service could not fetch Django's public keys (`SYNC_TICKET_JWKS_URL`). Check that the API is up (`docker compose ps`); the browser retries by itself.
 
+**The page looks out of date after an upgrade.** The app is kept by a service worker so it can start offline; a new version takes over at once but is used from the *next* visit, so reload once. To force it: browser developer tools → Application → Service Workers → Unregister (and "Clear site data" if you also want to drop the saved offline copies).
+
+**A document will not open offline.** Only documents you have opened **while signed in** are saved on the device, and signing out erases them. The dashboard shows what is available offline.
+
 **Sign-up or sign-in says "Too many attempts".** Rate limits are per address. Wait, or on a development machine run `make reset-limits`.
 
 **A port is already in use.** Change the matching `*_PORT` in `.env` and re-run `make up`. Changing `VITE_SYNC_URL` (the address the *browser* uses to reach the sync service) also needs `make up`, because it is baked into the web image at build time.
@@ -142,11 +147,13 @@ The settings you are most likely to touch:
 
 - **No email verification, password reset or change-password** (they need outgoing email). Consequently you can only share with someone who **already has an account**.
 - Changing a document's link access reconnects **everyone**, including the owner, who sees a brief "Offline" message (about a second).
-- `commenter` can read but not write; the commenting feature arrives in Phase 3.
+- `commenter` can read but not write; the commenting feature arrives in Phase 3C.
 - A stolen ticket works for up to 60 seconds; tickets are not single-use yet.
 - Login, registration, document creation and tickets need Redis (their rate limiter fails closed), so a Redis outage stops sign-ins and new connections while open sessions keep editing.
-- Edits made while **offline live only in the open browser tab**: closing it loses them. Browser storage arrives in Phase 3, and the UI says so while you are offline.
-- No presence or remote cursors yet (Phase 3).
+- **Saved copies on the device are not encrypted**, so anyone who can use that browser profile can read them until the person **signs out** (which erases them). An expired session or a closed browser does *not* erase them: that would destroy unsynced offline edits. If the browser itself will not give the app storage, the status says changes are held only in the open tab. A write over the browser's storage quota fails silently, and some browsers (notably Safari) may delete site data after about a week without a visit.
+- Offline, a document's saved title and role can be out of date; the server decides at the next connection. Creating, deleting and sharing documents need a connection.
+- The offline service worker needs HTTPS (or `localhost`). Its update flow (a new version replacing the old one) is configured but was only exercised for first install.
+- A cursor is shown only while that person's editor has focus (Tiptap's behaviour), so someone in a background tab has no visible caret, though they still appear in the "who is here" row.
 - Stored state is never compacted (Phase 4); documents with very long histories grow.
 - `cryptography` is pinned below 47: version 47 crashes (illegal instruction) inside Docker on the Apple Silicon setup this was built on. Dependabot is told to skip it; see `apps/api/pyproject.toml`.
 - In dark mode the colour pickers show a black/white placeholder for "no colour set".
@@ -158,6 +165,6 @@ The settings you are most likely to touch:
 | 0 | Foundation: monorepo, toolchain, CI, containers, config and secrets hygiene | **Done** |
 | 1 | CRDT core: Tiptap + Yjs editor, persistence, legacy data import, convergence tests | **Done** |
 | 2 | Identity and permissions: accounts, roles, signed tickets, read-only enforcement | **Done** |
-| 3 | Collaboration features: presence, offline storage, history, comments, export | Next |
+| 3 | Collaboration features. **3A** presence and offline: **Done**. **3B** version history and export: next. **3C** comments: planned | In progress |
 | 4 | Scale and reliability: multi-node routing, compaction, load and chaos tests | Planned |
 | 5 | Production readiness: IaC, observability, runbooks, security review | Planned |

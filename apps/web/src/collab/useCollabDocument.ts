@@ -1,3 +1,4 @@
+import { COLLAB_FIELD } from '@collab/editor-schema'
 import { HocuspocusProvider, type WebSocketStatus } from '@hocuspocus/provider'
 import { useCallback, useEffect, useState } from 'react'
 import * as Y from 'yjs'
@@ -5,6 +6,7 @@ import * as Y from 'yjs'
 import { ApiError } from '../api/client.ts'
 import { requestTicket } from '../api/endpoints.ts'
 import { SYNC_URL } from '../config.ts'
+import { openLocalCopy, type LocalCopyState } from '../offline/persistence.ts'
 
 export type ConnectionStatus = `${WebSocketStatus}`
 
@@ -38,6 +40,18 @@ export interface CollabDocument {
   status: ConnectionStatus
   /** True once the first sync finished: the document is loaded and the editor may mount. It stays true if the connection later drops, because the user can keep editing. */
   synced: boolean
+  /**
+   * May the editor be shown? Normally that is `synced`. It is also true when a copy saved on this device
+   * already holds the document, so a previously opened document opens at once, and with no connection.
+   * (An EMPTY copy does not count: a new document is seeded by the server, and an editor that mounted
+   * first would create its own first paragraph and end up with two.)
+   */
+  ready: boolean
+  /**
+   * The state of this document's copy on this device: `'off'` when there is none (nobody is signed in),
+   * otherwise see LocalCopyState.
+   */
+  localCopy: LocalCopyState | 'off'
   /** Local changes the server has not acknowledged yet. */
   hasUnsyncedChanges: boolean
   /**
@@ -74,6 +88,12 @@ const INITIAL: Live = {
   rejectedReason: null,
 }
 
+interface Local {
+  state: LocalCopyState | 'off'
+  /** Did the saved copy contain a document (as opposed to being empty or absent)? Decided when it loaded. */
+  hasContent: boolean
+}
+
 /**
  * Open a collaborative document: a Yjs document plus the provider that syncs it with the
  * server. Everything is torn down when `documentId` changes or the component unmounts.
@@ -91,11 +111,16 @@ const INITIAL: Live = {
  * Do not call provider.disconnect() immediately followed by provider.connect(): in the same tick
  * that leaves the provider stuck disconnected (measured while testing). Retrying replaces the
  * provider instead.
+ *
+ * `userId` is the signed-in person, or null for a visitor. A signed-in person also gets a copy of
+ * the document saved ON THIS DEVICE (src/offline), which is what lets them keep editing, and reopen
+ * the document, with no connection. Visitors get none: there is no account to erase it with.
  */
-export function useCollabDocument(documentId: string): CollabDocument {
+export function useCollabDocument(documentId: string, userId: string | null = null): CollabDocument {
   const [ydoc, setYdoc] = useState<Y.Doc | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [live, setLive] = useState<Live>(INITIAL)
+  const [local, setLocal] = useState<Local>({ state: 'off', hasContent: false })
 
   useEffect(() => {
     const doc = new Y.Doc()
@@ -104,6 +129,31 @@ export function useCollabDocument(documentId: string): CollabDocument {
     setYdoc(doc)
     return () => doc.destroy()
   }, [documentId])
+
+  // The copy saved on this device. It is attached to the SAME Y.Doc as the provider, so everything
+  // that arrives from the server is saved here, and everything saved here (including edits made
+  // offline) is sent to the server the next time the provider connects.
+  useEffect(() => {
+    if (ydoc === null) return
+    if (userId === null) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setLocal({ state: 'off', hasContent: false })
+      return
+    }
+    setLocal({ state: 'opening', hasContent: false })
+    const copy = openLocalCopy({
+      userId,
+      documentId,
+      ydoc,
+      onState: (state) =>
+        setLocal((current) => ({
+          state,
+          // Decided right when the saved content has been loaded; later states keep that answer.
+          hasContent: state === 'active' ? ydoc.getXmlFragment(COLLAB_FIELD).length > 0 : current.hasContent,
+        })),
+    })
+    return () => void copy.destroy()
+  }, [ydoc, userId, documentId])
 
   useEffect(() => {
     if (ydoc === null) return
@@ -131,6 +181,12 @@ export function useCollabDocument(documentId: string): CollabDocument {
       url: SYNC_URL,
       name: documentId,
       document: ydoc,
+      // Batch outgoing messages into 100 ms windows. A cursor move and a keystroke are each a
+      // message, so holding a key down would otherwise send ~60 a second, which is above the
+      // server's per-connection flood limit (50/s sustained) and would get a normal person
+      // disconnected. Batching merges the updates and keeps only the latest cursor, at a cost of
+      // at most 100 ms before others see a change.
+      flushDelay: 100,
       token: async () => {
         try {
           const ticket = await requestTicket(documentId)
@@ -173,5 +229,6 @@ export function useCollabDocument(documentId: string): CollabDocument {
 
   const retry = useCallback(() => setAttempt((count) => count + 1), [])
 
-  return { ydoc, retry, ...live }
+  const ready = live.synced || (local.state === 'active' && local.hasContent)
+  return { ydoc, retry, ready, localCopy: local.state, ...live }
 }

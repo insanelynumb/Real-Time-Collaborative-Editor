@@ -61,6 +61,19 @@ server {
         expires -1;
     }
 
+    # The service worker script (see vite.config.ts) must ALWAYS be revalidated. If a copy of it were
+    # cached for long, a faulty worker could not be replaced for as long as that cache lasted, and it
+    # decides what every other file the browser is given. (`expires`, not add_header, like the rest.)
+    location = /sw.js {
+        expires -1;
+    }
+
+    # Workbox's runtime that the worker loads is named after its content (workbox-<hash>.js), so it can
+    # be cached for a year like the other hashed files.
+    location ~ ^/workbox-[0-9a-f]+\.js$ {
+        expires 1y;
+    }
+
     # Single-page app: any other path is a client-side route (/d/<id>), so serve the app shell.
     location / {
         try_files $uri /index.html;

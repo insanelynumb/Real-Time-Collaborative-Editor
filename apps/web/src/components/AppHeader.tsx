@@ -30,10 +30,27 @@ export function AppHeader({ children }: { children?: ReactNode }) {
               type="button"
               className="button"
               disabled={logout.isPending}
-              onClick={() => logout.mutate(undefined, { onSuccess: () => void navigate('/login') })}
+              onClick={() => {
+                // Offline, anything typed since the connection dropped has not reached the server, and
+                // signing out erases the copy saved on this device. Say so before doing it.
+                if (
+                  !navigator.onLine &&
+                  !window.confirm(
+                    'You are offline. Signing out erases the copies of your documents saved on this device, including any changes that have not synced yet. Sign out anyway?',
+                  )
+                ) {
+                  return
+                }
+                logout.mutate(undefined, { onSuccess: () => void navigate('/login') })
+              }}
             >
               Sign out
             </button>
+            {logout.isError && (
+              <span className="form-error" role="alert">
+                Could not sign out. Check your connection and try again.
+              </span>
+            )}
           </>
         ) : (
           me.isSuccess &&

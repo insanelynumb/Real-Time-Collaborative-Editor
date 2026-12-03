@@ -1,9 +1,12 @@
 import { createEditorExtensions } from '@collab/editor-schema'
+import type { HocuspocusProvider } from '@hocuspocus/provider'
 import Collaboration from '@tiptap/extension-collaboration'
+import CollaborationCaret from '@tiptap/extension-collaboration-caret'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { useEffect, useState } from 'react'
 import type * as Y from 'yjs'
 
+import { NEUTRAL_COLOR } from './presence.ts'
 import { Toolbar } from './Toolbar.tsx'
 
 /**
@@ -14,14 +17,33 @@ import { Toolbar } from './Toolbar.tsx'
  * `readOnly` is what the SERVER granted. Hiding the toolbar and making the text non-editable is
  * a courtesy so people are not offered things that cannot work; the server drops a read-only
  * connection's changes regardless, so a modified client gains nothing.
+ *
+ * `provider` lets the editor draw other people's cursors and selections. It publishes this person's
+ * cursor too, but the NAME and COLOUR others see are decided by the server, whatever this says.
  */
-export function CollabEditor({ ydoc, readOnly }: { ydoc: Y.Doc; readOnly: boolean }) {
+export function CollabEditor({
+  ydoc,
+  provider,
+  userName,
+  readOnly,
+}: {
+  ydoc: Y.Doc
+  provider: HocuspocusProvider | null
+  userName: string
+  readOnly: boolean
+}) {
   const [contentError, setContentError] = useState<string | null>(null)
   const editable = !readOnly && contentError === null
 
   const editor = useEditor(
     {
-      extensions: [...createEditorExtensions(), Collaboration.configure({ document: ydoc })],
+      extensions: [
+        ...createEditorExtensions(),
+        Collaboration.configure({ document: ydoc }),
+        // The caret plugin binds to the provider's awareness when it is created, so a new provider
+        // (after "Try again") needs a new editor; the dependency list below does that.
+        ...(provider ? [CollaborationCaret.configure({ provider, user: { name: userName, color: NEUTRAL_COLOR } })] : []),
+      ],
       // Tiptap normally injects a <style> element into <head> at runtime. Our Content-Security-Policy
       // (rightly) refuses inline <style> elements, so that would be blocked and the editor would
       // lose rules it depends on (such as `white-space: pre-wrap`). The same rules live in
@@ -48,7 +70,7 @@ export function CollabEditor({ ydoc, readOnly }: { ydoc: Y.Doc; readOnly: boolea
         },
       },
     },
-    [ydoc],
+    [ydoc, provider],
   )
 
   // The server can change a connection's access mid-session (the owner changes a role and the

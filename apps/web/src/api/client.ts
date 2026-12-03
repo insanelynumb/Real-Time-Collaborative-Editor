@@ -28,6 +28,16 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The server could not be reached or could not answer: the network is down (status 0), or the web
+ * server's proxy has no API behind it (502, 503, 504) or the API itself failed (500). It is NOT a
+ * definite answer, so it is the one situation in which the app may fall back to what it saved on this
+ * device. A 401, 403, 404 or 422 is the server saying something, and must never be papered over.
+ */
+export function isUnreachable(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 0 || error.status >= 500)
+}
+
 const API_ROOT = '/api'
 const CSRF_COOKIE = 'csrftoken'
 const CSRF_HEADER = 'X-CSRFToken'

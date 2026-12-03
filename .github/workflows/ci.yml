@@ -173,6 +173,13 @@ jobs:
           if echo "$keys" | grep --quiet '"d"'; then echo "private key material in JWKS!"; exit 1; fi
           # The web app ships a Content-Security-Policy that names the sync service.
           curl --fail --silent --show-error --head "http://127.0.0.1:${WEB_PORT}/" | grep --ignore-case 'content-security-policy: .*script-src .self.'
+          # The offline service worker is served, and its script is never cached by the HTTP cache
+          # (a faulty worker must be replaceable at once). It precaches the app's own files only.
+          curl --fail --silent --show-error --head "http://127.0.0.1:${WEB_PORT}/sw.js" | grep --ignore-case 'cache-control: no-cache'
+          worker="$(curl --fail --silent --show-error "http://127.0.0.1:${WEB_PORT}/sw.js")"
+          echo "$worker" | grep --fixed-strings 'precacheAndRoute'
+          # It must never answer /api itself: those answers are personal and live.
+          echo "$worker" | grep --fixed-strings 'denylist'
 
       # The decisive check: a scripted run through the REAL stack, as a browser would use it:
       # accounts, CSRF, tickets, Origin checks, read-only enforcement, live role changes via Redis,

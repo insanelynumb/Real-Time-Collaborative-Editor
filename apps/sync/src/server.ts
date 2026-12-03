@@ -1,7 +1,7 @@
 import type { Duplex } from 'node:stream'
 
 import { Forbidden, type CloseEvent } from '@hocuspocus/common'
-import { Server } from '@hocuspocus/server'
+import { Server, type Connection, type Document } from '@hocuspocus/server'
 import { TiptapTransformer } from '@hocuspocus/transformer'
 import { COLLAB_FIELD, createEditorExtensions, createEmptyDoc } from '@collab/editor-schema'
 import type { JWTVerifyGetKey } from 'jose'
@@ -18,6 +18,14 @@ import { handleHttp, type HealthState } from './health.js'
 import { RateLimiter, TokenBucket } from './limits.js'
 import type { Logger } from './logger.js'
 import type { PermissionEvents } from './permissions.js'
+import {
+  applyPresencePolicy,
+  MAX_PRESENCE_CLIENTS_PER_CONNECTION,
+  pickColor,
+  presenceId,
+  presenceName,
+  selfMessage,
+} from './presence.js'
 import { ConnectionRejected } from './rejections.js'
 import { UnsavedDocuments } from './unsaved.js'
 
@@ -68,6 +76,23 @@ function stopHookChain(): Promise<never> {
 /** Client-controlled strings must be bounded before they reach a log line. */
 function clip(value: string, max = 80): string {
   return value.length > max ? `${value.slice(0, max)}…` : value
+}
+
+/**
+ * The colour a new connection shows in this document. The same person in a second tab keeps the
+ * colour they already have; otherwise they get their usual colour unless a collaborator is using it.
+ */
+function assignPresenceColor(document: Document, connection: Connection, context: ConnectionContext): string {
+  const taken = new Set<string>()
+  let inherited: string | undefined
+  for (const other of document.getConnections()) {
+    const otherContext = other === connection ? undefined : (other.context as ConnectionContext | undefined)
+    const color = otherContext?.presence.color
+    if (color === undefined) continue
+    if (otherContext?.user.id === context.user.id) inherited = color
+    else taken.add(color)
+  }
+  return inherited ?? pickColor(context.user.id, taken)
 }
 
 /** Answer a WebSocket handshake with a plain HTTP error and hang up. Nothing is upgraded. */
@@ -205,6 +230,7 @@ export function createSyncApp({
         'connection authenticated',
       )
 
+      const pid = presenceId(ticket.userId, documentName)
       const context: ConnectionContext = {
         user: { id: ticket.userId, name: ticket.name },
         role: ticket.role,
@@ -214,8 +240,54 @@ export function createSyncApp({
           bucket: new TokenBucket(config.messageBurst, config.messageRatePerSecond, clock),
           tripped: false,
         },
+        presence: { id: pid, name: presenceName(ticket.userId, ticket.name, pid), color: undefined, warned: false },
       }
       return context
+    },
+
+    /**
+     * Once a connection is established, tell it how it appears to others. A client never sees the
+     * server-rewritten version of its OWN presence (the sender ignores an echo of its own state), so
+     * without this it could not know the colour the server gave it, or recognise itself in the list.
+     */
+    connected({ connection, context }) {
+      const presence = context.presence
+      presence.color ??= assignPresenceColor(connection.document, connection, context)
+      connection.sendStateless(selfMessage({ id: presence.id, name: presence.name, color: presence.color }))
+      return Promise.resolve()
+    },
+
+    /**
+     * Presence (cursors, "who is here") is published by the CLIENT and relayed to everyone, so
+     * every update is rewritten here first: the name, colour and id are the server's, only a valid
+     * cursor survives, and a connection can only touch the presence it owns. See presence.ts.
+     */
+    beforeHandleAwareness({ document, connection, context, states, removedClients }) {
+      if (connection === undefined || context === undefined) return Promise.resolve() // server-internal update
+
+      context.presence.color ??= assignPresenceColor(document, connection, context)
+
+      const refused = applyPresencePolicy({
+        states,
+        removedClients,
+        identity: { id: context.presence.id, name: context.presence.name, color: context.presence.color },
+        owned: document.getClients(connection),
+        // Only asked for a client id this connection has not used before, so the common case (a cursor
+        // moving) never scans the other connections.
+        ownedByOther: (clientId) =>
+          document.getConnections().some((other) => other !== connection && document.getClients(other).has(clientId)),
+        maxClients: MAX_PRESENCE_CLIENTS_PER_CONNECTION,
+      })
+      // A connection that is already closing still delivers its last "I am leaving" message after the
+      // server released its clients. Dropping that is harmless and is not abuse, so it is not logged.
+      if (refused > 0 && document.hasConnection(connection) && !context.presence.warned) {
+        context.presence.warned = true // once per connection: a hostile client could otherwise fill the log
+        logger.warn(
+          { documentName: clip(document.name), userId: context.user.id, refused },
+          'presence update partly refused: it named clients this connection does not own',
+        )
+      }
+      return Promise.resolve()
     },
 
     // Per message. If a connection sends faster than a person (or an honest client) ever would,
