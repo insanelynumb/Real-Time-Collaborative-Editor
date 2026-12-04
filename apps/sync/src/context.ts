@@ -20,4 +20,6 @@ export interface ConnectionContext {
    * which colours the other people in the document already have.
    */
   presence: { id: string; name: string; color: string | undefined; warned: boolean }
+  /** Version-history requests (see versions.ts). Separate from `flood`, which counts every message. */
+  versions: { bucket: TokenBucket }
 }

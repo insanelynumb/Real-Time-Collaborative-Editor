@@ -1,7 +1,9 @@
 import * as Y from 'yjs'
 
 import { assertDocumentId } from '../document-id.js'
+import type { Logger } from '../logger.js'
 import type { Pool } from './pool.js'
+import { decideAutoSnapshot, hashState, historySummary, insertVersion, pruneVersions, type Queryable } from './version-store.js'
 
 export interface DocumentStore {
   /** The stored state, or `null` if the document has never been saved. */
@@ -13,7 +15,61 @@ export interface DocumentStore {
   save(documentId: string, state: Uint8Array): Promise<void>
 }
 
-export function createDocumentStore(pool: Pool): DocumentStore {
+export interface VersioningOptions {
+  /** Keep the state a save replaces as an automatic version if the history is older than this. 0 turns it off. */
+  autoIntervalMs: number
+  /** How many automatic versions to keep per document; the oldest are deleted. */
+  autoMax: number
+  logger: Logger
+}
+
+interface StoredRow {
+  state: Buffer
+  updated_at: Date
+  created_at: Date
+  now: Date
+}
+
+/**
+ * Keep the state this save is about to replace, if it is time (see decideAutoSnapshot).
+ *
+ * Runs INSIDE the save transaction, after the row is locked, so two saves can never both decide to
+ * snapshot, and a snapshot exists exactly when the save that caused it committed. But saving is the
+ * guarantee and history is a feature: everything here sits in a SAVEPOINT, so a failure in it (a full
+ * disk for the extra row, say) is rolled back and logged and the SAVE STILL HAPPENS. Without the
+ * savepoint, one failed statement would abort the whole transaction and lose the save.
+ */
+async function snapshotReplacedState(
+  client: Queryable,
+  documentId: string,
+  replaced: StoredRow,
+  options: VersioningOptions,
+): Promise<void> {
+  await client.query('SAVEPOINT version_snapshot')
+  try {
+    const state = new Uint8Array(replaced.state.buffer, replaced.state.byteOffset, replaced.state.byteLength)
+    const hash = hashState(state)
+    const history = await historySummary(client, documentId, hash)
+    const wanted = decideAutoSnapshot({
+      now: replaced.now,
+      intervalMs: options.autoIntervalMs,
+      documentCreatedAt: replaced.created_at,
+      lastVersionCreatedAt: history.lastVersionCreatedAt,
+      alreadyInHistory: history.alreadyInHistory,
+    })
+    if (wanted) {
+      // The CONTENT was the document's state until now, since it was last saved: that is its time.
+      await insertVersion(client, { documentId, kind: 'auto', state, capturedAt: replaced.updated_at })
+      await pruneVersions(client, documentId, 'auto', options.autoMax)
+    }
+    await client.query('RELEASE SAVEPOINT version_snapshot')
+  } catch (error) {
+    await client.query('ROLLBACK TO SAVEPOINT version_snapshot')
+    options.logger.error({ err: error, documentName: documentId }, 'could not keep an automatic version; the save carries on')
+  }
+}
+
+export function createDocumentStore(pool: Pool, versioning?: VersioningOptions): DocumentStore {
   return {
     async load(documentId) {
       assertDocumentId(documentId)
@@ -49,11 +105,16 @@ export function createDocumentStore(pool: Pool): DocumentStore {
           // Already exists. Lock the row so concurrent savers are serialised, then merge
           // instead of overwrite so a stale writer (for example a second node that has not
           // seen the latest edits yet) can never erase data that is already stored.
-          const { rows } = await client.query<{ state: Buffer }>(
-            'SELECT state FROM document_state WHERE document_id = $1 FOR UPDATE',
+          const { rows } = await client.query<StoredRow>(
+            'SELECT state, updated_at, created_at, now() AS now FROM document_state WHERE document_id = $1 FOR UPDATE',
             [documentId],
           )
-          const existing = rows[0]?.state
+          const stored = rows[0]
+          const existing = stored?.state
+
+          if (stored && versioning && versioning.autoIntervalMs > 0) {
+            await snapshotReplacedState(client, documentId, stored, versioning)
+          }
 
           // ORDER MATTERS FOR SIZE: where updates overlap, the FIRST argument wins. The
           // incoming state comes from a live document that has already garbage-collected

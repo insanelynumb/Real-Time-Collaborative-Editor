@@ -15,7 +15,9 @@ The browser holds a CRDT copy of the document (a Yjs `Y.Doc`). The editor (Tipta
 │ React app (Vite + TypeScript)                            built    │
 │  ├─ TanStack Query ───────────► REST /api: login, documents,      │
 │  │                                sharing, tickets       built    │
-│  │                              comments                 Phase 3  │
+│  │                              comments                 Phase 3C │
+│  ├─ History panel + version preview (editors, owners)    built    │
+│  ├─ Export: HTML, Markdown, text, PDF (print), in-browser built   │
 │  └─ Tiptap editor                                        built    │
 │      ├─ ProseMirror (schema from @collab/editor-schema)  built    │
 │      ├─ y-tiptap binding ⇄ Y.Doc                         built    │
@@ -35,9 +37,11 @@ Django API (control plane)  built       Sync service (data plane)  built
   tickets: EdDSA JWTs + /.well-known/    drops connections when access changes,
     jwks.json                            retries failed saves, loads/stores
   publishes "access changed" to Redis    documents, graceful shutdown
-  Phase 3: comments, history             owns its schema + migrations
+  Phase 3C: comments                     owns its schema + migrations
                                          rewrites every presence update
                                          (who/where: server decides)
+                                         version history: snapshots, preview,
+                                         restore, over stateless messages
         │   ▲                                    │  ▲
         │   └──── JWKS (public key) ─────────────┘  │ subscribes to
         │                                            │ "access changed"
@@ -64,11 +68,14 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 | Users, login, sessions (built) | Live `Y.Doc` per open document (built) |
 | Document list, titles (built) | Merging and broadcasting updates (built) |
 | Sharing, roles, link settings (built); invites by email (not built: needs email) | Presence: rewrites every cursor / "who is here" update so the server decides name, colour and ownership (built, [ADR 0010](adr/0010-presence-server-decides-identity.md)) |
-| Comment threads, notifications (Phase 3) | Debounced persistence, retry of failed saves (built) |
+| Comment threads, notifications (Phase 3C) | Debounced persistence, retry of failed saves (built) |
 | Issuing WebSocket tickets, publishing the key set (built) | Ticket verification, Origin check, read-only enforcement (built) |
-| Export, search, audit log (Phase 3 and later) | Close connections on permission change (built) |
+| Search, audit log (later) | Close connections on permission change (built) |
+| | Version history: automatic and named snapshots, preview, restore, owner-only delete (built, [ADR 0012](adr/0012-version-history.md)) |
 
-## 5. What exists today (Phase 3A)
+Export is neither: it runs in the browser on what the person can already read ([ADR 0013](adr/0013-export-in-the-browser.md)).
+
+## 5. What exists today (Phase 3B)
 
 | Piece | State |
 |---|---|
@@ -86,11 +93,12 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 | **Presence** (Phase 3A): other people's cursors and selections, in the colour the server chose, and a "who is here" list; the server rewrites every update, refuses impersonation, blanking-out and junk, and tells each connection how it appears ([ADR 0010](adr/0010-presence-server-decides-identity.md)) | built |
 | **Offline** (Phase 3A): a signed-in person's documents are saved on the device (IndexedDB), edits made offline survive a closed tab and sync when the connection returns, a document used before opens with no connection, and a service worker lets the app itself start with no network. Sign out erases everything saved on the device ([ADR 0011](adr/0011-offline-copy-on-device.md)) | built |
 | Legacy Quill data imported (`make import-legacy`), then given an owner (`make adopt-document`) | built |
+| **Version history** (Phase 3B): the server keeps the state a save replaces as an automatic version (at most one per 10 minutes by default), people can save **named** versions, preview any version read-only, **restore** one (as a forward edit that merges with live typing, after saving the current text as a safety version) and, for owners, delete one. Editors and owners only; everyone is told when a restore happens ([ADR 0012](adr/0012-version-history.md)) | built |
+| **Export** (Phase 3B): HTML (a self-contained page with a no-script policy), Markdown, plain text, and PDF through the print dialog; of the live document or of a past version; every value is allowlisted and every text escaped ([ADR 0013](adr/0013-export-in-the-browser.md)) | built |
 | `GET /healthz`, `GET /readyz` on the API (Postgres + Redis) and the sync service (Postgres, fails while draining) | built |
-| End-to-end script against the running stack (`make e2e`, 47 checks) | built |
+| End-to-end script against the running stack (`make e2e`, 65 checks, including version history) | built |
 | CI: lint, type-check, tests (sync and API against real Postgres and Redis), migrations check, Django deploy checklist, container smoke test (including the service worker), e2e | built (not yet run on GitHub) |
 | Email verification, password reset, change password, inviting people who have no account | not built (needs outgoing email) |
-| Version history, export | Phase 3B |
 | Comments | Phase 3C |
 | Compaction of stored state, multi-node routing, load tests | Phase 4 |
 
@@ -112,7 +120,9 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 
 **Who is here.** Each browser publishes its cursor as awareness. The sync service rewrites every update before relaying it: name, colour and id come from the signed ticket, only a strictly validated cursor survives, and a connection may only publish or remove client ids it owns. It also tells each connection how it appears to others (`presence.self`). Batching (`flushDelay: 100`) keeps a held-down key under the flood limit. See [ADR 0010](adr/0010-presence-server-decides-identity.md).
 
-**Restore a version (Phase 3B).** Restoring is a *new forward edit* that replaces the content with the old content, not an overwrite, so every client sees it and the previous state stays recoverable.
+**Save a version, preview, restore (Phase 3B).** Editors and owners open the History panel; the page asks `versions.list` over the already-authenticated WebSocket (a stateless message with a request id) and the sync service answers from Postgres. "Save version" is sent only when the tab has no unsynced changes, and the server snapshots the **live** in-memory document, not the possibly-stale database row. A preview is the version decoded to ProseMirror JSON and **validated against the editor schema** on the server, shown in a separate editor bound to nothing. **Restore** keeps the live state as a `before-restore` version (re-doing it if anyone typed during that database write, giving up with `busy` after 3 tries), then, in one synchronous step, applies the old content as a structural diff in a `local`-origin transaction. Every client receives an ordinary update and merges it with concurrent typing; cursors in unchanged text survive. It is not undoable with Ctrl+Z; the safety version is the undo. Everyone connected is told ("Alice restored the document to the version from ..."). The server also keeps automatic versions: when a save replaces a stored state, that old state is kept if the history has not been added to in the last 10 minutes, inside the save transaction and a savepoint, so a failed snapshot can never fail the save. See [ADR 0012](adr/0012-version-history.md).
+
+**Export (Phase 3B).** In the browser, from the document on screen or a previewed version: a serializer per format walks the ProseMirror JSON, every attribute value passes an allowlist, every text is escaped, and the file is handed to the browser as a download. PDF is the print dialog with a print stylesheet. See [ADR 0013](adr/0013-export-in-the-browser.md).
 
 **Rolling deploy.** SIGTERM → readiness fails → connections close → pending saves flush (bounded by a timeout) → exit. Clients reconnect elsewhere and re-sync.
 
@@ -127,6 +137,10 @@ Rows marked **verified** were exercised by automated tests and, where noted, a r
 | Device storage is unavailable, blocked, or deleted from under an open tab | Editing carries on; the status says changes are held only in this tab (unavailable), or saving to the device stops without an error (deleted) | Unit-tested against a stand-in for the storage library; "deleted while open" is also tested against the real one. A write over the device's quota fails silently (library behaviour) |
 | Someone is demoted or removed while offline | On reconnect the server refuses their edits; the page tells a demoted person that changes made on this device were not accepted and offers to discard them. A removed person's saved copy is erased | **Verified** against a real server (edits restored from the device are applied for an editor and refused for a viewer) |
 | A client floods presence or sends forged presence | Forged and surplus entries are dropped; a flood closes the socket | **Verified** over the live stack, including impersonation, removing someone else's presence, and junk fields |
+| Keeping an automatic version fails (for example the extra row cannot be written) | The save still succeeds; the failure is logged | **Verified** by a test that makes only the version insert fail, and by a mutation check: removing the savepoint rollback makes it fail |
+| Someone types while a restore is saving its safety copy | The copy is saved again, so it contains their text; after 3 tries the restore is refused as `busy` and changes nothing | **Verified** against a real server with real Tiptap editors, including a mutation check that removes the "did anything change?" test |
+| A client sends malformed, oversized or forged version requests | Answered with an error or ignored; the server keeps running; another document's version ids are never reachable | **Verified** (21 hostile messages, role and isolation tests). Hocuspocus does not await the handler, so a throw would exit the process: the handler catches everything |
+| The database fails during a history request | The request answers "unavailable"; editing is unaffected; a restore whose safety copy cannot be saved is not applied | **Verified** |
 | Postgres down | Saves fail | **Verified.** The failed document is kept in memory and retried with backoff; it cannot be unloaded while unsaved, even if every client leaves; the shutdown flush tries once more |
 | Network partition between a client and the server | The client keeps editing; the provider reconnects by itself | **Verified** by a fuzz test that cuts and restores real connections (150 seeds) |
 | Redis down | Open sessions keep editing, but access changes are not pushed to sync nodes, and Django's login, registration, document creation and **ticket** endpoints fail with a server error, because their rate limiter needs Redis and fails closed (not covered by a test; `/readyz` reports it) | The connection-age limit bounds how stale a permission can be; on reconnect a node closes every connection so nothing stays stale. Failing closed means an outage cannot become an unlimited-password-guessing window; the cost is that reconnects cannot get tickets until Redis returns |
@@ -146,7 +160,11 @@ Start with one node. To add nodes, route each document to one node by hashing it
 
 ```sql
 -- Owned by the sync service: built. Applied by its own migration runner (apps/sync/migrations).
-document_state (document_id uuid PRIMARY KEY, state bytea NOT NULL, created_at, updated_at)
+document_state    (document_id uuid PRIMARY KEY, state bytea NOT NULL, created_at, updated_at)
+document_versions (id uuid pk, document_id uuid, kind 'auto'|'named'|'before-restore', label (1-100 chars,
+                   required when named), state bytea, state_hash bytea (sha256), bytes, created_by_id,
+                   created_by_name, captured_at (when the content was current), created_at)
+                                                     -- ADR 0012. No foreign key, like document_state.
 
 -- Owned by Django: built (apps/api/accounts, apps/api/documents)
 accounts_user       (id uuid pk, email unique, display_name, password (Argon2), is_active, is_staff,
@@ -165,8 +183,7 @@ localStorage  collab:v1:me                          who is signed in
 Cache Storage the app's own files (index.html, JS, CSS), kept by the service worker. Never /api.
 
 -- Planned
-comment_threads / comments / audit_log                                                     -- Phase 3
-document_versions (id, document_id, state bytea, label, reason, created_by, created_at)   -- Phase 3, sync service
+comment_threads / comments / audit_log                                                     -- Phase 3C and later
 document_text     (document_id pk, body, updated_at)                                       -- derived, for search
 ```
 

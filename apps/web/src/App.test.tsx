@@ -31,6 +31,8 @@ interface FakeProvider {
   config: FakeProviderConfig
   destroyed: boolean
   awareness: Awareness
+  /** Everything the page sent as a stateless message, in order. */
+  sent: string[]
   emit: (event: string, payload: unknown) => void
 }
 const fake = vi.hoisted(() => ({ instances: [] as FakeProvider[] }))
@@ -42,11 +44,15 @@ vi.mock('@hocuspocus/provider', async () => {
       config: FakeProviderConfig
       destroyed = false
       awareness: Awareness
+      sent: string[] = []
       private listeners = new Map<string, Set<(payload: unknown) => void>>()
       constructor(config: FakeProviderConfig) {
         this.config = config
         this.awareness = new RealAwareness(config.document)
         fake.instances.push(this)
+      }
+      sendStateless(payload: string) {
+        this.sent.push(payload)
       }
       on(event: string, listener: (payload: unknown) => void) {
         this.listeners.set(event, (this.listeners.get(event) ?? new Set()).add(listener))
@@ -1230,3 +1236,560 @@ describe('working without a connection', () => {
     expect(screen.queryByText(/could not be saved, because you can no longer edit/i)).not.toBeInTheDocument()
   })
 })
+
+// ---- version history and export -----------------------------------------------------------------
+
+type Sent = { type: string; id: string } & Record<string, unknown>
+const sentRequests = (type?: string): Sent[] =>
+  live()
+    .sent.map((payload) => JSON.parse(payload) as Sent)
+    .filter((message) => type === undefined || message.type === type)
+/** The server says something to this page, as a stateless message. */
+const serverSays = (message: unknown) => emit(() => live().emit('stateless', { payload: JSON.stringify(message) }))
+/** The server answers the most recent request of `type`. */
+function answerLatest(type: string, op: string, data: unknown) {
+  const request = sentRequests(type).at(-1)
+  if (!request) throw new Error(`the page never sent ${type}`)
+  serverSays({ type: 'versions.ok', id: request.id, op, data })
+}
+function failLatest(type: string, code: string, message: string) {
+  const request = sentRequests(type).at(-1)
+  if (!request) throw new Error(`the page never sent ${type}`)
+  serverSays({ type: 'versions.error', id: request.id, code, message })
+}
+
+const NAMED = {
+  id: '11111111-1111-4111-8111-111111111111',
+  kind: 'named',
+  label: 'Sent to the client',
+  capturedAt: '2026-12-03T10:20:30.000Z',
+  author: 'Olive Owner',
+  bytes: 100,
+}
+const AUTO = {
+  id: '22222222-2222-4222-8222-222222222222',
+  kind: 'auto',
+  label: null,
+  capturedAt: '2026-12-03T09:00:00.000Z',
+  author: null,
+  bytes: 80,
+}
+const OLD_CONTENT = {
+  type: 'doc',
+  content: [{ type: 'paragraph', attrs: { textAlign: null }, content: [{ type: 'text', text: 'The old words' }] }],
+}
+
+/** Open a document, open the History panel, and have the server answer the first list. */
+async function openHistory(role: 'owner' | 'editor' = 'owner', versions: unknown[] = [NAMED, AUTO]) {
+  const user = userEvent.setup()
+  await openAs(role, 'read-write')
+  await user.click(screen.getByRole('button', { name: 'History' }))
+  await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(1))
+  answerLatest('versions.list', 'list', { versions })
+  const panel = await screen.findByRole('complementary', { name: 'Version history' })
+  await waitFor(() => expect(within(panel).queryByText('Loading versions…')).not.toBeInTheDocument())
+  return { user, panel }
+}
+
+/** Open the first version in the list as a preview, and have the server send its content. */
+async function previewNamed(user: ReturnType<typeof userEvent.setup>, panel: HTMLElement) {
+  await user.click(within(panel).getByRole('button', { name: /^Sent to the client/ }))
+  await waitFor(() => expect(sentRequests('versions.get')).toHaveLength(1))
+  expect(sentRequests('versions.get')[0]).toMatchObject({ versionId: NAMED.id })
+  answerLatest('versions.get', 'get', { version: NAMED, content: OLD_CONTENT })
+  await screen.findByText('The old words')
+}
+
+describe('version history', () => {
+  it.each([
+    ['owner', 'read-write'],
+    ['editor', 'read-write'],
+  ] as const)('is offered to %s', async (role, scope) => {
+    await openAs(role, scope)
+    expect(screen.getByRole('button', { name: 'History' })).toBeInTheDocument()
+  })
+
+  it.each([
+    ['commenter', 'readonly'],
+    ['viewer', 'readonly'],
+  ] as const)('is not offered to a %s, and nothing is ever asked of the server on their behalf', async (role, scope) => {
+    await openAs(role, scope)
+
+    expect(screen.queryByRole('button', { name: 'History' })).not.toBeInTheDocument()
+    expect(live().sent).toEqual([])
+  })
+
+  it('asks for the list only when the panel is opened, then shows what the server says', async () => {
+    const user = userEvent.setup()
+    await openAs('owner', 'read-write')
+    expect(sentRequests('versions.list')).toHaveLength(0)
+
+    await user.click(screen.getByRole('button', { name: 'History' }))
+
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(1))
+    expect(screen.getByText('Loading versions…')).toBeInTheDocument()
+  })
+
+  it('shows each version with its name, when it was made and who made it', async () => {
+    const { panel } = await openHistory()
+
+    const named = within(panel).getByRole('button', { name: /^Sent to the client/ })
+    expect(named).toHaveTextContent('Olive Owner')
+    expect(within(panel).getByRole('button', { name: /^Automatic version/ })).toBeInTheDocument()
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(2)
+  })
+
+  it('explains an empty history', async () => {
+    const { panel } = await openHistory('owner', [])
+    expect(within(panel).getByText(/No versions yet/)).toBeInTheDocument()
+  })
+
+  it('shows what went wrong, and tries again on request', async () => {
+    const user = userEvent.setup()
+    await openAs('owner', 'read-write')
+    await user.click(screen.getByRole('button', { name: 'History' }))
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(1))
+
+    failLatest('versions.list', 'unavailable', 'Version history is unavailable right now. Try again shortly.')
+    expect(await screen.findByText(/unavailable right now/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(2))
+    answerLatest('versions.list', 'list', { versions: [NAMED] })
+    expect(await screen.findByRole('button', { name: /^Sent to the client/ })).toBeInTheDocument()
+    expect(screen.queryByText(/unavailable right now/)).not.toBeInTheDocument()
+  })
+
+  it('reloads the list when someone else changes the history', async () => {
+    await openHistory()
+
+    serverSays({ type: 'versions.changed' })
+    serverSays({ type: 'versions.changed' }) // a burst is one request, not two
+
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(sentRequests('versions.list')).toHaveLength(2)
+  })
+
+  it('says history needs a connection while offline, and loads again when the connection returns', async () => {
+    const { panel } = await openHistory()
+
+    emit(() => live().config.onStatus({ status: 'disconnected' }))
+
+    expect(await within(panel).findByText(/History needs a connection\. It will load/)).toBeInTheDocument()
+    expect(within(panel).getByLabelText('Name this version')).toBeDisabled()
+    expect(within(panel).getByRole('button', { name: 'Save version' })).toBeDisabled()
+
+    emit(() => live().config.onStatus({ status: 'connected' }))
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(2))
+  })
+
+  it('stops offering history, with nothing left on screen, when the server makes this person read-only', async () => {
+    await openHistory()
+
+    emit(() => live().config.onAuthenticated({ scope: 'readonly' }))
+
+    await waitFor(() => expect(screen.queryByRole('complementary', { name: 'Version history' })).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: 'History' })).not.toBeInTheDocument()
+  })
+
+  it('closes the panel', async () => {
+    const { user, panel } = await openHistory()
+    await user.click(within(panel).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('complementary', { name: 'Version history' })).not.toBeInTheDocument()
+  })
+})
+
+describe('saving a named version', () => {
+  it('sends the name, shows it was saved, and reloads the list', async () => {
+    const { user, panel } = await openHistory()
+
+    await user.type(within(panel).getByLabelText('Name this version'), 'Release candidate')
+    await user.click(within(panel).getByRole('button', { name: 'Save version' }))
+
+    await waitFor(() => expect(sentRequests('versions.create')).toHaveLength(1))
+    expect(sentRequests('versions.create')[0]).toMatchObject({ label: 'Release candidate' })
+    expect(within(panel).getByRole('button', { name: 'Saving…' })).toBeDisabled()
+
+    answerLatest('versions.create', 'create', { version: { ...NAMED, id: '33333333-3333-4333-8333-333333333333', label: 'Release candidate' } })
+    expect(await within(panel).findByText(/Saved “Release candidate”/)).toBeInTheDocument()
+    expect(within(panel).getByLabelText('Name this version')).toHaveValue('')
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(2))
+  })
+
+  it('does not offer saving until there is a name', async () => {
+    const { user, panel } = await openHistory()
+    const save = within(panel).getByRole('button', { name: 'Save version' })
+
+    expect(save).toBeDisabled()
+    await user.type(within(panel).getByLabelText('Name this version'), '   ')
+    expect(save).toBeDisabled()
+    await user.type(within(panel).getByLabelText('Name this version'), 'x')
+    expect(save).toBeEnabled()
+  })
+
+  it('waits for the latest edits to reach the server, so the version is not missing them', async () => {
+    const { user, panel } = await openHistory()
+    await user.type(within(panel).getByLabelText('Name this version'), 'Draft')
+
+    emit(() => live().config.onUnsyncedChanges({ number: 2 }))
+
+    expect(within(panel).getByRole('button', { name: 'Save version' })).toBeDisabled()
+    expect(within(panel).getByText(/Waiting for your latest changes to sync/)).toBeInTheDocument()
+
+    emit(() => live().config.onUnsyncedChanges({ number: 0 }))
+    expect(within(panel).getByRole('button', { name: 'Save version' })).toBeEnabled()
+  })
+
+  it('shows the server’s reason when it refuses, and keeps the name so nothing has to be retyped', async () => {
+    const { user, panel } = await openHistory()
+    await user.type(within(panel).getByLabelText('Name this version'), 'One too many')
+    await user.click(within(panel).getByRole('button', { name: 'Save version' }))
+    await waitFor(() => expect(sentRequests('versions.create')).toHaveLength(1))
+
+    failLatest('versions.create', 'limit-reached', 'This document has reached its limit of named versions. Delete one first.')
+
+    expect(await within(panel).findByRole('alert')).toHaveTextContent(/limit of named versions/)
+    expect(within(panel).getByLabelText('Name this version')).toHaveValue('One too many')
+    expect(within(panel).getByRole('button', { name: 'Save version' })).toBeEnabled()
+  })
+})
+
+describe('looking at a past version', () => {
+  it('shows it in place of the document, clearly marked, without touching the live document', async () => {
+    const { user, panel } = await openHistory()
+    const ydoc = live().config.document
+    const before = Y.encodeStateAsUpdate(ydoc)
+
+    await previewNamed(user, panel)
+
+    expect(screen.getByText(/You are looking at a past version, not the current document/)).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Document' })).not.toBeInTheDocument() // the live editor is out of the way
+    expect(Y.encodeStateAsUpdate(ydoc)).toEqual(before) // and nothing changed in it
+    expect(within(panel).getByRole('button', { name: /^Sent to the client/ })).toHaveAttribute('aria-current', 'true')
+  })
+
+  it('goes back to the document', async () => {
+    const { user, panel } = await openHistory()
+    await previewNamed(user, panel)
+
+    await user.click(screen.getByRole('button', { name: 'Back to the document' }))
+
+    expect(screen.queryByText(/You are looking at a past version/)).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Document' })).toBeInTheDocument()
+  })
+
+  it('says so when the version cannot be read, and offers another try', async () => {
+    const { user, panel } = await openHistory()
+    await user.click(within(panel).getByRole('button', { name: /^Sent to the client/ }))
+    await waitFor(() => expect(sentRequests('versions.get')).toHaveLength(1))
+
+    failLatest('versions.get', 'corrupt', 'That version cannot be read.')
+
+    expect(await screen.findByText('That version cannot be read.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Restore this version' })).toBeDisabled() // nothing to restore from
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(sentRequests('versions.get')).toHaveLength(2))
+  })
+
+  it('opens a version already seen without asking again', async () => {
+    const { user, panel } = await openHistory()
+    await previewNamed(user, panel)
+    await user.click(screen.getByRole('button', { name: 'Back to the document' }))
+
+    await user.click(within(panel).getByRole('button', { name: /^Sent to the client/ }))
+
+    expect(await screen.findByText('The old words')).toBeInTheDocument()
+    expect(sentRequests('versions.get')).toHaveLength(1)
+  })
+
+  it('shows content this app cannot display as a warning, never as a broken page', async () => {
+    const { user, panel } = await openHistory()
+    await user.click(within(panel).getByRole('button', { name: /^Sent to the client/ }))
+    await waitFor(() => expect(sentRequests('versions.get')).toHaveLength(1))
+
+    answerLatest('versions.get', 'get', {
+      version: NAMED,
+      content: { type: 'doc', content: [{ type: 'hologram', content: [{ type: 'text', text: 'from the future' }] }] },
+    })
+
+    expect(await screen.findByText(/contains content this version of the app cannot display/)).toBeInTheDocument()
+  })
+})
+
+describe('restoring a version', () => {
+  it('asks first, then restores, returns to the document and reloads the list', async () => {
+    const { user, panel } = await openHistory()
+    await previewNamed(user, panel)
+
+    await user.click(screen.getByRole('button', { name: 'Restore this version' }))
+    expect(screen.getByText(/Replace everyone’s current text with this version/)).toBeInTheDocument()
+    expect(sentRequests('versions.restore')).toHaveLength(0) // not yet: that was only the question
+
+    await user.click(screen.getByRole('button', { name: 'Yes, restore' }))
+    await waitFor(() => expect(sentRequests('versions.restore')).toHaveLength(1))
+    expect(sentRequests('versions.restore')[0]).toMatchObject({ versionId: NAMED.id })
+    expect(screen.getByRole('button', { name: 'Restoring…' })).toBeDisabled()
+
+    answerLatest('versions.restore', 'restore', { restored: NAMED, safety: null })
+
+    await waitFor(() => expect(screen.queryByText(/You are looking at a past version/)).not.toBeInTheDocument())
+    expect(screen.getByRole('textbox', { name: 'Document' })).toBeInTheDocument()
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(2))
+  })
+
+  it('does nothing if the person changes their mind', async () => {
+    const { user, panel } = await openHistory()
+    await previewNamed(user, panel)
+    await user.click(screen.getByRole('button', { name: 'Restore this version' }))
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(screen.getByRole('button', { name: 'Restore this version' })).toBeInTheDocument()
+    expect(sentRequests('versions.restore')).toHaveLength(0)
+  })
+
+  it('stays on the preview and says why when the restore fails', async () => {
+    const { user, panel } = await openHistory()
+    await previewNamed(user, panel)
+    await user.click(screen.getByRole('button', { name: 'Restore this version' }))
+    await user.click(screen.getByRole('button', { name: 'Yes, restore' }))
+    await waitFor(() => expect(sentRequests('versions.restore')).toHaveLength(1))
+
+    failLatest('versions.restore', 'busy', 'The document is busy. Try again in a moment.')
+
+    expect(await screen.findByText('The document is busy. Try again in a moment.')).toBeInTheDocument()
+    expect(screen.getByText(/You are looking at a past version/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Restore this version' })).toBeEnabled() // and it can be tried again
+  })
+
+  it('cannot be confirmed once the connection is gone', async () => {
+    const { user, panel } = await openHistory()
+    await previewNamed(user, panel)
+    await user.click(screen.getByRole('button', { name: 'Restore this version' }))
+
+    emit(() => live().config.onStatus({ status: 'disconnected' }))
+
+    expect(screen.getByRole('button', { name: 'Yes, restore' })).toBeDisabled()
+  })
+
+  it('tells EVERYONE, a viewer included, that the text was restored, and by whom', async () => {
+    const user = userEvent.setup()
+    await openAs('viewer', 'readonly')
+
+    serverSays({ type: 'document.restored', by: 'Fran Friend', capturedAt: '2026-12-03T10:20:30.000Z' })
+
+    const banner = await screen.findByText(/Fran Friend restored the document to the version from/)
+    await user.click(within(banner.closest('p')!).getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByText(/Fran Friend restored the document/)).not.toBeInTheDocument()
+  })
+
+  it('never shows a restore announcement that does not look like one', async () => {
+    await openAs('viewer', 'readonly')
+
+    serverSays({ type: 'document.restored', by: 5, capturedAt: 'later' })
+    serverSays({ type: 'document.restored' })
+
+    expect(screen.queryByText(/restored the document/)).not.toBeInTheDocument()
+  })
+})
+
+describe('deleting a version', () => {
+  it('is offered to the owner only', async () => {
+    await openHistory('editor')
+    expect(screen.queryByRole('button', { name: /^Delete / })).not.toBeInTheDocument()
+  })
+
+  it('asks first, then deletes and reloads the list', async () => {
+    const { user, panel } = await openHistory('owner')
+
+    await user.click(within(panel).getByRole('button', { name: 'Delete Sent to the client' }))
+    expect(sentRequests('versions.delete')).toHaveLength(0)
+    await user.click(within(panel).getByRole('button', { name: 'Delete for good' }))
+
+    await waitFor(() => expect(sentRequests('versions.delete')).toHaveLength(1))
+    expect(sentRequests('versions.delete')[0]).toMatchObject({ versionId: NAMED.id })
+    answerLatest('versions.delete', 'delete', { id: NAMED.id })
+    await waitFor(() => expect(sentRequests('versions.list')).toHaveLength(2))
+    answerLatest('versions.list', 'list', { versions: [AUTO] })
+    await waitFor(() => expect(within(panel).queryByRole('button', { name: /^Sent to the client/ })).not.toBeInTheDocument())
+  })
+
+  it('keeps the version if the person says "Keep"', async () => {
+    const { user, panel } = await openHistory('owner')
+    await user.click(within(panel).getByRole('button', { name: 'Delete Sent to the client' }))
+
+    await user.click(within(panel).getByRole('button', { name: 'Keep' }))
+
+    expect(within(panel).getByRole('button', { name: 'Delete Sent to the client' })).toBeInTheDocument()
+    expect(sentRequests('versions.delete')).toHaveLength(0)
+  })
+
+  it('closes the preview of a version that has just been deleted', async () => {
+    const { user, panel } = await openHistory('owner')
+    await previewNamed(user, panel)
+
+    await user.click(within(panel).getByRole('button', { name: 'Delete Sent to the client' }))
+    await user.click(within(panel).getByRole('button', { name: 'Delete for good' }))
+    await waitFor(() => expect(sentRequests('versions.delete')).toHaveLength(1))
+    answerLatest('versions.delete', 'delete', { id: NAMED.id })
+
+    await waitFor(() => expect(screen.queryByText(/You are looking at a past version/)).not.toBeInTheDocument())
+  })
+
+  it('shows the reason if the server refuses', async () => {
+    const { user, panel } = await openHistory('owner')
+    await user.click(within(panel).getByRole('button', { name: 'Delete Sent to the client' }))
+    await user.click(within(panel).getByRole('button', { name: 'Delete for good' }))
+    await waitFor(() => expect(sentRequests('versions.delete')).toHaveLength(1))
+
+    failLatest('versions.delete', 'forbidden', 'You do not have permission to do that.')
+
+    expect(await within(panel).findByText('You do not have permission to do that.')).toBeInTheDocument()
+    expect(within(panel).getByRole('button', { name: /^Sent to the client/ })).toBeInTheDocument()
+  })
+})
+
+describe('exporting', () => {
+  const downloads: Array<{ filename: string; blob: Blob }> = []
+  let print: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    downloads.length = 0
+    const urls = new Map<string, Blob>()
+    Object.assign(URL, {
+      createObjectURL: (blob: Blob) => {
+        const url = `blob:test/${urls.size + 1}`
+        urls.set(url, blob)
+        return url
+      },
+      revokeObjectURL: () => undefined,
+    })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function click(this: HTMLAnchorElement) {
+      const blob = urls.get(this.href)
+      if (blob) downloads.push({ filename: this.download, blob })
+    })
+    print = vi.fn()
+    vi.spyOn(window, 'print').mockImplementation(print as () => void)
+  })
+  afterEach(() => {
+    Reflect.deleteProperty(URL, 'createObjectURL')
+    Reflect.deleteProperty(URL, 'revokeObjectURL')
+  })
+
+  /** Put a heading and a formatted paragraph into the live document, as if someone had typed them. */
+  function write() {
+    const ydoc = live().config.document
+    act(() => {
+      const heading = new Y.XmlElement('heading')
+      heading.setAttribute('level', 2 as unknown as string) // the editor's binding stores the level as a number
+      heading.insert(0, [new Y.XmlText('Quarterly plan')])
+      const paragraph = new Y.XmlElement('paragraph')
+      const bold = new Y.XmlText()
+      bold.insert(0, 'bold words', { bold: {} })
+      paragraph.insert(0, [new Y.XmlText('Some '), bold])
+      ydoc.getXmlFragment(COLLAB_FIELD).insert(0, [heading, paragraph])
+    })
+  }
+
+  it('downloads what is on screen as Markdown, named after the document', async () => {
+    const user = userEvent.setup()
+    await openAs('editor', 'read-write')
+    write()
+    await screen.findByText('Quarterly plan')
+
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    await user.click(screen.getByRole('button', { name: /Markdown/ }))
+
+    expect(downloads).toHaveLength(1)
+    expect(downloads[0]?.filename).toBe('Plan.md')
+    expect(await downloads[0]?.blob.text()).toBe('## Quarterly plan\n\nSome **bold words**\n')
+    expect(await screen.findByText('Downloaded Plan.md')).toBeInTheDocument()
+  })
+
+  it('downloads a complete web page, and plain text', async () => {
+    const user = userEvent.setup()
+    await openAs('editor', 'read-write')
+    write()
+    await screen.findByText('Quarterly plan')
+
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    await user.click(screen.getByRole('button', { name: /Web page/ }))
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    await user.click(screen.getByRole('button', { name: /Plain text/ }))
+
+    expect(downloads.map((d) => d.filename)).toEqual(['Plan.html', 'Plan.txt'])
+    const html = await downloads[0]?.blob.text()
+    expect(html).toContain('<h2>Quarterly plan</h2>')
+    expect(html).toContain("default-src 'none'")
+    expect(await downloads[1]?.blob.text()).toBe('Quarterly plan\n\nSome bold words\n')
+  })
+
+  it('opens the print dialog for PDF', async () => {
+    const user = userEvent.setup()
+    await openAs('editor', 'read-write')
+
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    await user.click(screen.getByRole('button', { name: /PDF/ }))
+
+    expect(print).toHaveBeenCalledTimes(1)
+    expect(downloads).toEqual([])
+  })
+
+  it('is available to people who can only read, because reading a document includes taking a copy', async () => {
+    await openAs('viewer', 'readonly')
+    expect(screen.getByRole('button', { name: 'Export' })).toBeInTheDocument()
+  })
+
+  it('closes with Escape, and with a click elsewhere, and never exports by itself', async () => {
+    const user = userEvent.setup()
+    await openAs('editor', 'read-write')
+
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    expect(screen.getByRole('button', { name: /Markdown/ })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('button', { name: /Markdown/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Export' })).toHaveFocus()
+
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    await user.click(document.body)
+    expect(screen.queryByRole('button', { name: /Markdown/ })).not.toBeInTheDocument()
+    expect(downloads).toEqual([])
+  })
+
+  it('exports a past version instead of the live document, under a name that says which', async () => {
+    const user = userEvent.setup()
+    const { panel } = await openHistory('owner')
+    write() // the live document says something else entirely
+    await previewNamed(user, panel)
+
+    const bar = screen.getByText(/You are looking at a past version/).closest('div')!
+    await user.click(within(bar).getByRole('button', { name: 'Export' }))
+    await user.click(within(bar).getByRole('button', { name: /Markdown/ }))
+
+    expect(downloads).toHaveLength(1)
+    expect(downloads[0]?.filename).toBe('Plan (Sent to the client).md')
+    expect(await downloads[0]?.blob.text()).toBe('The old words\n')
+  })
+
+  it('shows a clear message, and downloads nothing, when a document cannot be exported', async () => {
+    const user = userEvent.setup()
+    const { panel } = await openHistory('owner')
+    await user.click(within(panel).getByRole('button', { name: /^Sent to the client/ }))
+    await waitFor(() => expect(sentRequests('versions.get')).toHaveLength(1))
+    // Nested deeper than anything is exported: the exporter refuses rather than overflowing the stack.
+    let deep: Record<string, unknown> = { type: 'paragraph', content: [{ type: 'text', text: 'deep' }] }
+    for (let level = 0; level < 150; level += 1) deep = { type: 'blockquote', content: [deep] }
+    answerLatest('versions.get', 'get', { version: NAMED, content: { type: 'doc', content: [deep] } })
+    await screen.findByText(/You are looking at a past version/)
+
+    const bar = screen.getByText(/You are looking at a past version/).closest('div')!
+    await waitFor(() => expect(within(bar).getByRole('button', { name: 'Export' })).toBeEnabled())
+    await user.click(within(bar).getByRole('button', { name: 'Export' }))
+    await user.click(within(bar).getByRole('button', { name: /Markdown/ }))
+
+    expect(await within(bar).findByRole('alert')).toHaveTextContent('This document is nested too deeply to export.')
+    expect(downloads).toEqual([])
+  })
+})
+

@@ -32,6 +32,7 @@ describe('loadConfig', () => {
       storeMaxDebounceMs: 10_000,
       maxPayloadBytes: 8 * 1024 * 1024,
       saveRetry: { baseMs: 1_000, maxMs: 30_000 },
+      versions: { autoIntervalMs: 600_000, autoMax: 100, namedMax: 200 },
       ticket: {
         jwksUrl: 'http://api:8000/.well-known/jwks.json',
         issuer: 'collab-api',
@@ -147,6 +148,32 @@ describe('loadConfig', () => {
     expect(errorMessage({ ...REQUIRED, SYNC_SAVE_RETRY_BASE_MS: '5000', SYNC_SAVE_RETRY_MAX_MS: '100' })).toContain(
       'SYNC_SAVE_RETRY_MAX_MS',
     )
+  })
+
+  it('reads the version-history limits, converting the interval to milliseconds', () => {
+    expect(
+      loadConfig({
+        ...REQUIRED,
+        SYNC_VERSION_AUTO_INTERVAL_SECONDS: '30',
+        SYNC_VERSION_AUTO_MAX: '7',
+        SYNC_VERSION_NAMED_MAX: '9',
+      }).versions,
+    ).toEqual({ autoIntervalMs: 30_000, autoMax: 7, namedMax: 9 })
+  })
+
+  it('lets an operator turn automatic versions off with an interval of 0', () => {
+    expect(loadConfig({ ...REQUIRED, SYNC_VERSION_AUTO_INTERVAL_SECONDS: '0' }).versions.autoIntervalMs).toBe(0)
+  })
+
+  it.each([
+    ['SYNC_VERSION_AUTO_INTERVAL_SECONDS', '-1'],
+    ['SYNC_VERSION_AUTO_INTERVAL_SECONDS', '86401'],
+    ['SYNC_VERSION_AUTO_MAX', '0'],
+    ['SYNC_VERSION_AUTO_MAX', '1001'],
+    ['SYNC_VERSION_NAMED_MAX', '0'],
+    ['SYNC_VERSION_NAMED_MAX', 'lots'],
+  ])('rejects %s=%s, naming the variable', (name, value) => {
+    expect(errorMessage({ ...REQUIRED, [name]: value })).toContain(name)
   })
 })
 

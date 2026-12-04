@@ -592,3 +592,265 @@ input.doc-heading:focus-visible {
 .presence-more {
   background-color: var(--muted);
 }
+
+/* ---- version history & export ---------------------------------------------------- */
+.button-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.button-primary:hover {
+  background: color-mix(in srgb, var(--accent) 85%, #000);
+}
+
+.button-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+/* The page is narrower than the panel needs: widen it only while the panel is open. */
+.page:has(.workspace-with-panel) {
+  max-width: 80rem;
+}
+
+.workspace {
+  display: block;
+}
+
+.workspace-with-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 20rem;
+  gap: 1rem;
+  align-items: start;
+}
+
+.workspace-main {
+  min-width: 0;
+}
+
+.history-panel {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.history-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.history-save {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0.75rem 0;
+}
+
+.history-save label {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.history-save-row {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.history-save-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.version-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.version-open {
+  display: flex;
+  flex: 1 1 8rem;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.version-open:hover {
+  background: var(--bg-soft);
+}
+
+.version-open[aria-current='true'] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.version-title {
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-meta {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.version-confirm,
+.restore-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.preview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--bg-soft);
+}
+
+.preview-bar p {
+  flex: 1 1 18rem;
+  margin: 0;
+}
+
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+}
+
+.version-preview .tiptap.document {
+  border-radius: 8px;
+}
+
+.export-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.export-list {
+  position: absolute;
+  top: calc(100% + 0.25rem);
+  right: 0;
+  z-index: 10;
+  width: 17rem;
+  margin: 0;
+  padding: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: Canvas;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  list-style: none;
+}
+
+.export-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.export-choice:hover,
+.export-choice:focus-visible {
+  background: var(--bg-soft);
+}
+
+@media (max-width: 52rem) {
+  .workspace-with-panel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- printing ("Export > PDF") ---------------------------------------------------- */
+/* Leave only the document: no header, toolbar, panels, banners or buttons, and no frame around the
+   text. The browser's print dialog does the rest ("Save as PDF"). */
+@media print {
+  .app-header,
+  .toolbar,
+  .status,
+  .banner,
+  .history-panel,
+  .preview-bar,
+  .export-menu,
+  .copy-feedback,
+  .share-dialog {
+    display: none !important;
+  }
+
+  .page,
+  .page:has(.workspace-with-panel) {
+    max-width: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .workspace-with-panel {
+    display: block;
+  }
+
+  .tiptap.document {
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+  }
+
+  input.doc-heading {
+    border: 0;
+  }
+
+  .tiptap.document a {
+    color: inherit;
+  }
+}

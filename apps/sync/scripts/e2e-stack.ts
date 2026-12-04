@@ -13,8 +13,12 @@
  */
 import { randomUUID } from 'node:crypto'
 
+import { COLLAB_FIELD, createEditorExtensions } from '@collab/editor-schema'
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider'
+import { TiptapTransformer } from '@hocuspocus/transformer'
+import { getSchema, type JSONContent } from '@tiptap/core'
 import { WebSocket as NodeWebSocket } from 'ws'
+import { prosemirrorJSONToYXmlFragment } from 'y-prosemirror'
 import * as Y from 'yjs'
 
 import { forgeAwarenessFrame } from '../test/helpers/awareness.js'
@@ -204,6 +208,46 @@ function handshake(origin: string | null): Promise<number> {
   })
 }
 
+// --- version history -----------------------------------------------------------------------------
+
+interface HistoryReply {
+  type?: string
+  id?: string
+  op?: string
+  code?: string
+  by?: string
+  data?: unknown
+}
+const replies = (client: Client): HistoryReply[] =>
+  client.stateless().flatMap((text) => {
+    try {
+      return [JSON.parse(text) as HistoryReply]
+    } catch {
+      return []
+    }
+  })
+
+/** Send one version request and wait for the server's answer to it (matched by its id). */
+async function ask(client: Client, type: string, params: Record<string, unknown> = {}): Promise<HistoryReply> {
+  const id = randomUUID()
+  client.provider.sendStateless(JSON.stringify({ type, id, ...params }))
+  const find = () => replies(client).find((reply) => reply.id === id)
+  await waitFor(() => find() !== undefined, `an answer to ${type}`)
+  return find() ?? { type: 'no-answer' }
+}
+const versionsOf = (reply: HistoryReply): Array<Record<string, unknown>> => {
+  const list = at(reply.data, 'versions')
+  return Array.isArray(list) ? (list as Array<Record<string, unknown>>) : []
+}
+
+const schema = getSchema(createEditorExtensions())
+const canonical = (json: JSONContent): string => JSON.stringify(schema.nodeFromJSON(json).toJSON())
+const contentOf = (ydoc: Y.Doc): string => canonical(TiptapTransformer.fromYdoc(ydoc, COLLAB_FIELD) as JSONContent)
+const write = (client: Client, json: JSONContent): void => {
+  prosemirrorJSONToYXmlFragment(schema, json, client.ydoc.getXmlFragment(COLLAB_FIELD))
+}
+const paragraph = (text: string): JSONContent => ({ type: 'paragraph', content: [{ type: 'text', text }] })
+
 // --- the scenario ------------------------------------------------------------------------------
 
 const clients: Client[] = []
@@ -337,6 +381,73 @@ try {
 
   alicePresent.destroy()
   check('presence leaves with the connection', await waitFor(() => seenBy(watcher, alicePresent) === undefined, 'Alice to leave'))
+
+  step('10. Version history: who may use it, saving, previewing, restoring')
+  const historyDoc = String(at((await alice.request('POST', '/api/documents', { title: 'History' })).json, 'id'))
+  await alice.request('POST', `/api/documents/${historyDoc}/members`, { email: bobUser.email, role: 'editor' })
+  await alice.request('PATCH', `/api/documents/${historyDoc}`, { link_access: 'view' })
+  const hAlice = track(open(historyDoc, ticketFrom(alice, historyDoc)))
+  const hBob = track(open(historyDoc, ticketFrom(bob, historyDoc)))
+  const hVisitor = track(open(historyDoc, ticketFrom(new Session(), historyDoc)))
+  check('the owner, an editor and a link visitor connect', await waitFor(() => hAlice.synced() && hBob.synced() && hVisitor.synced(), 'all three to sync'))
+
+  const FIRST: JSONContent = { type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Plan' }] }, paragraph('The first draft')] }
+  const SECOND: JSONContent = { type: 'doc', content: [paragraph('Rewritten from scratch')] }
+  write(hAlice, FIRST)
+  check('Bob sees the first draft', await waitFor(() => contentOf(hBob.ydoc) === canonical(FIRST), 'the first draft'))
+
+  check('a read-only visitor is refused the history', (await ask(hVisitor, 'versions.list')).code === 'forbidden')
+  check('and cannot save a version', (await ask(hVisitor, 'versions.create', { label: 'sneaky' })).code === 'forbidden')
+  check('a new document has no history', versionsOf(await ask(hAlice, 'versions.list')).length === 0)
+
+  const saved = await ask(hAlice, 'versions.create', { label: 'First draft' })
+  const savedId = String(at(saved.data, 'version', 'id'))
+  check(
+    'Alice saves a named version, under her real name',
+    saved.type === 'versions.ok' && at(saved.data, 'version', 'label') === 'First draft' && at(saved.data, 'version', 'author') === 'Alice',
+  )
+
+  write(hAlice, SECOND)
+  check('the document moves on', await waitFor(() => contentOf(hBob.ydoc) === canonical(SECOND), 'the rewrite'))
+  check('Bob, an editor, sees the version in the history', versionsOf(await ask(hBob, 'versions.list')).some((v) => v.id === savedId))
+  const preview = await ask(hBob, 'versions.get', { versionId: savedId })
+  check('and previews it exactly as it was saved', JSON.stringify(at(preview.data, 'content')) === canonical(FIRST))
+  check('Bob cannot delete a version: only the owner can', (await ask(hBob, 'versions.delete', { versionId: savedId })).code === 'forbidden')
+
+  const restored = await ask(hBob, 'versions.restore', { versionId: savedId })
+  check('Bob restores it', restored.type === 'versions.ok')
+  check(
+    'everyone, the read-only visitor included, now has the first draft',
+    await waitFor(() => [hAlice, hBob, hVisitor].every((c) => contentOf(c.ydoc) === canonical(FIRST)), 'the restored text'),
+  )
+  check(
+    'everyone was told it was restored, and by whom',
+    await waitFor(() => [hAlice, hBob, hVisitor].every((c) => replies(c).some((m) => m.type === 'document.restored' && m.by === 'Bob')), 'the notice'),
+  )
+  const safety = await ask(hAlice, 'versions.get', { versionId: String(at(restored.data, 'safety', 'id')) })
+  check(
+    'what the restore replaced was kept as a safety version',
+    at(restored.data, 'safety', 'kind') === 'before-restore' && JSON.stringify(at(safety.data, 'content')) === canonical(SECOND),
+  )
+  check(
+    'only people who can edit are told the history changed',
+    replies(hAlice).some((m) => m.type === 'versions.changed') && replies(hVisitor).every((m) => m.type !== 'versions.changed'),
+  )
+
+  const bobElsewhere = track(open(presenceDoc, ticketFrom(bob, presenceDoc))) // a different document Bob may also edit
+  check('Bob opens another document', await waitFor(() => bobElsewhere.synced(), 'the other document'))
+  check('a version id from the first document opens nothing in it', (await ask(bobElsewhere, 'versions.get', { versionId: savedId })).code === 'not-found')
+  check('and restores nothing in it', (await ask(bobElsewhere, 'versions.restore', { versionId: savedId })).code === 'not-found')
+
+  check('the owner deletes a version', (await ask(hAlice, 'versions.delete', { versionId: savedId })).type === 'versions.ok')
+  check('and it is gone from the history', !versionsOf(await ask(hBob, 'versions.list')).some((v) => v.id === savedId))
+
+  await pause(800) // let the request allowance refill before the junk below
+  for (const junk of ['not json', '{"type":"versions.get","id":"x","versionId":"nope"}', '{"type":"versions.explode"}']) {
+    hBob.provider.sendStateless(junk)
+  }
+  await pause(800)
+  check('junk on the history channel does not hurt the server', (await ask(hBob, 'versions.list')).type === 'versions.ok' && (await handshake(ORIGIN)) === 101)
 } catch (error) {
   failures += 1
   console.error('\nUnexpected failure:', error)

@@ -2,7 +2,7 @@
 
 A collaborative rich-text editor where several people edit the same document at once and every edit merges: no overwriting, no lost work, even across disconnects. People sign in, own documents, share them with specific people or by link, and the server enforces who may read and who may write.
 
-> **Status: Phase 3A (presence and offline) complete.** On top of the Phase 2 accounts, roles and signed tickets, people now see each other's cursors, and a signed-in person's documents are kept on their device so they can keep working (and reopen documents) with no connection. Version history and export are next (Phase 3B), then comments (Phase 3C). See the [roadmap](#roadmap) and [Known limitations](#known-limitations).
+> **Status: Phase 3B (version history and export) complete.** On top of presence and offline (3A) and the Phase 2 accounts, roles and signed tickets, editors can now go back in time: the server keeps earlier versions automatically, people can name a version, preview it, and restore it, and any document or past version can be exported as a web page, Markdown, plain text or PDF. Comments are next (Phase 3C). See the [roadmap](#roadmap) and [Known limitations](#known-limitations).
 
 ## What works today
 
@@ -14,6 +14,8 @@ A collaborative rich-text editor where several people edit the same document at 
 - **Rich text.** Headings, bold/italic/underline, bullet and numbered lists, alignment, text and highlight colour, inline code, links (typed or pasted URLs become links).
 - **Durable.** Documents survive reloads, server restarts and database outages. If a save fails, the server keeps the document in memory and retries until it succeeds.
 - **Works offline.** For signed-in people, every document is also saved on the device. If the connection drops you can keep typing, even close the tab or restart the browser; when the connection returns, offline edits from several people merge. A document you have opened before **opens with no connection at all** (a service worker lets the app itself start), and the dashboard lists what is available offline. **Signing out erases everything saved on the device.**
+- **Version history.** Editors and owners can open **History**: the server keeps earlier states automatically (at most one every 10 minutes while people edit), and anyone can **name a version** ("Sent to the client"). Click a version to **preview** it, read-only and clearly marked, then **restore** it. A restore is a normal edit that everyone receives and that merges with what people are typing; the text it replaced is saved first as a "Before a restore" version, so a restore can itself be undone. Only the owner can delete a version. Everyone connected is told when a restore happens.
+- **Export.** Download the document, or any past version, as a **web page**, **Markdown** or **plain text**, or choose **PDF** (it opens the browser's print dialog: choose "Save as PDF"). Anyone who can read a document can export it. Exported links and colours are checked and all text is escaped, so a hostile document cannot put a script or a booby-trapped link in the file.
 - The original Quill editor's data can be imported (`make import-legacy`) and given an owner (`make adopt-document`).
 
 ## How it works
@@ -27,7 +29,7 @@ Read [docs/architecture.md](docs/architecture.md) for the design and [docs/adr/]
 ```
 apps/
   api/       Django control plane: accounts, documents/sharing, tickets, JWKS, health, admin
-  sync/      Node/TypeScript sync service: Hocuspocus, ticket auth, persistence, its own SQL migrations
+  sync/      Node/TypeScript sync service: Hocuspocus, ticket auth, persistence, version history, its own SQL migrations
   web/       React + Vite + Tiptap client (served by nginx, which also proxies /api to Django)
 packages/
   editor-schema/   the Tiptap schema shared by web and sync (it is part of the data format)
@@ -92,7 +94,7 @@ make check       # lint + type-check + all tests: exactly what CI runs
 make test        # tests only
 make lint        # ruff + eslint
 make typecheck   # mypy (strict) + tsc
-make e2e         # 47 end-to-end checks against the RUNNING stack (run `make up` first)
+make e2e         # 65 end-to-end checks against the RUNNING stack (run `make up` first)
 ```
 
 The API and sync tests need Postgres and Redis (`make infra-up`; `make test-api` and `make test-sync` do it for you). Each test run creates and drops its own throwaway database. `make e2e` registers throwaway accounts, and registration is rate limited per address (10 an hour), so after several runs use `make reset-limits` (development only: it empties the API's Redis cache database).
@@ -113,6 +115,8 @@ The settings you are most likely to touch:
 | `REGISTRATION_OPEN` | `false` stops new accounts being created |
 | `SYNC_MAX_CONNECTION_AGE_SECONDS` | Longest a socket lives before it must fetch a new ticket (default 900) |
 | `SYNC_SAVE_RETRY_BASE_MS` / `SYNC_SAVE_RETRY_MAX_MS` | Retry timing after a failed save (default 1000 / 30000) |
+| `SYNC_VERSION_AUTO_INTERVAL_SECONDS` | At most one automatic version per document this often (default 600; `0` turns automatic versions off, named versions still work; maximum 86400) |
+| `SYNC_VERSION_AUTO_MAX` / `SYNC_VERSION_NAMED_MAX` | Versions kept per document: automatic ones (the oldest are deleted; default 100) and named ones (further requests are refused; default 200) |
 
 ## Security notes
 
@@ -154,7 +158,12 @@ The settings you are most likely to touch:
 - Offline, a document's saved title and role can be out of date; the server decides at the next connection. Creating, deleting and sharing documents need a connection.
 - The offline service worker needs HTTPS (or `localhost`). Its update flow (a new version replacing the old one) is configured but was only exercised for first install.
 - A cursor is shown only while that person's editor has focus (Tiptap's behaviour), so someone in a background tab has no visible caret, though they still appear in the "who is here" row.
-- Stored state is never compacted (Phase 4); documents with very long histories grow.
+- Stored state is never compacted (Phase 4); documents with very long histories grow. Each saved version is a whole copy of the document, so version storage grows with document size (bounded by the retention settings above).
+- **A document's history keeps text that was deleted from it.** Anyone who can edit can read earlier versions, so deleting something sensitive from the text does not remove it from the history until an owner deletes the versions containing it.
+- Any editor can restore a version, which replaces everyone's current text (after saving it as a safety version). There is no separate permission for it.
+- Automatic versions are coarse: edits made and replaced within one interval are not recoverable unless someone named a version. A restore cannot be undone with Ctrl+Z; use the "Before a restore" version it creates.
+- History is not available to viewers, commenters or link visitors, and needs a connection (it is not kept for offline use). Exporting to Word is not supported.
+- Exported Markdown writes underline, colour and alignment as inline HTML, which some Markdown renderers strip, leaving plain text.
 - `cryptography` is pinned below 47: version 47 crashes (illegal instruction) inside Docker on the Apple Silicon setup this was built on. Dependabot is told to skip it; see `apps/api/pyproject.toml`.
 - In dark mode the colour pickers show a black/white placeholder for "no colour set".
 
@@ -165,6 +174,6 @@ The settings you are most likely to touch:
 | 0 | Foundation: monorepo, toolchain, CI, containers, config and secrets hygiene | **Done** |
 | 1 | CRDT core: Tiptap + Yjs editor, persistence, legacy data import, convergence tests | **Done** |
 | 2 | Identity and permissions: accounts, roles, signed tickets, read-only enforcement | **Done** |
-| 3 | Collaboration features. **3A** presence and offline: **Done**. **3B** version history and export: next. **3C** comments: planned | In progress |
+| 3 | Collaboration features. **3A** presence and offline: **Done**. **3B** version history and export: **Done**. **3C** comments: next | In progress |
 | 4 | Scale and reliability: multi-node routing, compaction, load and chaos tests | Planned |
 | 5 | Production readiness: IaC, observability, runbooks, security review | Planned |

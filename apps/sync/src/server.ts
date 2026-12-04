@@ -13,6 +13,7 @@ import type { Config } from './config.js'
 import { CLOSE_TOO_MANY_MESSAGES, dropConnections, dropExpiredConnections } from './connections.js'
 import type { ConnectionContext } from './context.js'
 import type { DocumentStore } from './db/document-store.js'
+import type { Queryable } from './db/version-store.js'
 import { isDocumentId } from './document-id.js'
 import { handleHttp, type HealthState } from './health.js'
 import { RateLimiter, TokenBucket } from './limits.js'
@@ -28,6 +29,7 @@ import {
 } from './presence.js'
 import { ConnectionRejected } from './rejections.js'
 import { UnsavedDocuments } from './unsaved.js'
+import { createVersionService, REQUEST_BURST, REQUEST_REFILL_PER_SECOND } from './versions.js'
 
 export type { ConnectionContext } from './context.js'
 
@@ -40,6 +42,8 @@ export interface SyncAppOptions {
   config: Config
   logger: Logger
   store: DocumentStore
+  /** Where version history is read and written. In production: the same pool the store uses. */
+  versionDb: Queryable
   /** Rejects if the database is unreachable or not migrated. Drives /readyz. */
   checkDatabase: () => Promise<void>
   /** The public keys that verify tickets. In production: fetched from Django and cached. */
@@ -112,6 +116,7 @@ export function createSyncApp({
   config,
   logger,
   store,
+  versionDb,
   checkDatabase,
   ticketKeys,
   permissionEvents,
@@ -121,6 +126,12 @@ export function createSyncApp({
   const health: HealthState = { draining: false }
   const allowedOrigins = new Set(config.allowedOrigins)
   const upgradeLimiter = new RateLimiter(config.upgradeLimitPerMinute, 60_000, clock)
+  const versionService = createVersionService({
+    db: versionDb,
+    logger,
+    namedMax: config.versions.namedMax,
+    clock,
+  })
   let timers: NodeJS.Timeout[] = []
 
   const checkDatabaseLogged = async (): Promise<void> => {
@@ -241,6 +252,7 @@ export function createSyncApp({
           tripped: false,
         },
         presence: { id: pid, name: presenceName(ticket.userId, ticket.name, pid), color: undefined, warned: false },
+        versions: { bucket: new TokenBucket(REQUEST_BURST, REQUEST_REFILL_PER_SECOND, clock) },
       }
       return context
     },
@@ -288,6 +300,16 @@ export function createSyncApp({
         )
       }
       return Promise.resolve()
+    },
+
+    /**
+     * Version history requests (list, preview, save, restore, delete). The service answers on the same
+     * connection and NEVER throws: Hocuspocus does not await this hook, so a throw here would be an
+     * unhandled rejection, which exits the process. Messages that are not version requests (other
+     * features share this channel) are ignored by the service.
+     */
+    onStateless({ connection, document, documentName, payload }) {
+      return versionService.handle({ connection, document, documentName, payload })
     },
 
     // Per message. If a connection sends faster than a person (or an honest client) ever would,

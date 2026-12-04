@@ -1,5 +1,6 @@
 import { createEditorExtensions } from '@collab/editor-schema'
 import type { HocuspocusProvider } from '@hocuspocus/provider'
+import type { Editor } from '@tiptap/core'
 import Collaboration from '@tiptap/extension-collaboration'
 import CollaborationCaret from '@tiptap/extension-collaboration-caret'
 import { EditorContent, useEditor } from '@tiptap/react'
@@ -26,11 +27,14 @@ export function CollabEditor({
   provider,
   userName,
   readOnly,
+  onEditor,
 }: {
   ydoc: Y.Doc
   provider: HocuspocusProvider | null
   userName: string
   readOnly: boolean
+  /** Told which editor is showing (and `null` when it goes away), so the page can export what is on screen. */
+  onEditor?: (editor: Editor | null) => void
 }) {
   const [contentError, setContentError] = useState<string | null>(null)
   const editable = !readOnly && contentError === null
@@ -78,6 +82,11 @@ export function CollabEditor({
   useEffect(() => {
     editor?.setEditable(editable)
   }, [editor, editable])
+
+  useEffect(() => {
+    onEditor?.(editor)
+    return () => onEditor?.(null)
+  }, [editor, onEditor])
 
   return (
     <div className="editor">

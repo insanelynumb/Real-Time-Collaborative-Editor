@@ -22,7 +22,12 @@ const pool = createPool(config, logger)
 const app = createSyncApp({
   config,
   logger,
-  store: createDocumentStore(pool),
+  store: createDocumentStore(pool, {
+    autoIntervalMs: config.versions.autoIntervalMs,
+    autoMax: config.versions.autoMax,
+    logger,
+  }),
+  versionDb: pool,
   checkDatabase: () => checkDatabase(pool),
   ticketKeys: createRemoteKeys(config.ticket.jwksUrl),
   permissionEvents: createRedisPermissionEvents({

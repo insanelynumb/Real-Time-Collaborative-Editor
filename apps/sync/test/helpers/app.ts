@@ -3,6 +3,7 @@ import { inject } from 'vitest'
 import { loadConfig, type Config } from '../../src/config.js'
 import { checkDatabase, createDocumentStore, type DocumentStore } from '../../src/db/document-store.js'
 import { createPool, type Pool } from '../../src/db/pool.js'
+import type { Queryable } from '../../src/db/version-store.js'
 import { createLogger } from '../../src/logger.js'
 import { createSyncApp, type SyncApp } from '../../src/server.js'
 import { createMemoryPermissionEvents } from './permission-events.js'
@@ -56,6 +57,8 @@ export interface TestAppOptions {
   checkDatabase?: () => Promise<void>
   /** Wrap the store the app uses, to inject failures. */
   wrapStore?: (real: DocumentStore) => DocumentStore
+  /** Replace where version history is read and written (to inject failures). Default: the real pool. */
+  versionDb?: Queryable
   /** Trust a different key set than the shared test issuer (for example one that fails). */
   ticketKeys?: JWTVerifyGetKey
   /** Control time (maximum connection age). */
@@ -70,12 +73,17 @@ export async function startTestApp(
   const config = testConfig(overrides)
   const logger = createLogger(config.logLevel)
   const pool = createPool(config, logger)
-  const store = createDocumentStore(pool)
+  const store = createDocumentStore(pool, {
+    autoIntervalMs: config.versions.autoIntervalMs,
+    autoMax: config.versions.autoMax,
+    logger,
+  })
   const permissions = createMemoryPermissionEvents()
   const app = createSyncApp({
     config,
     logger,
     store: options.wrapStore ? options.wrapStore(store) : store,
+    versionDb: options.versionDb ?? pool,
     checkDatabase: options.checkDatabase ?? (() => checkDatabase(pool)),
     ticketKeys: options.ticketKeys ?? issuer.keys,
     permissionEvents: permissions.events,

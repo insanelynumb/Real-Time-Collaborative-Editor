@@ -69,6 +69,16 @@ const schema = z
     SYNC_SAVE_RETRY_BASE_MS: z.coerce.number().int().min(10).default(1_000),
     SYNC_SAVE_RETRY_MAX_MS: z.coerce.number().int().min(10).default(30_000),
 
+    // --- Version history (ADR 0012) ---
+    // While people edit, the state a save replaces is kept as an automatic version, at most once per
+    // this many seconds. 0 turns automatic versions off (named versions still work).
+    SYNC_VERSION_AUTO_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(600),
+    // Automatic versions kept per document (the oldest are deleted). Named versions are never deleted
+    // automatically.
+    SYNC_VERSION_AUTO_MAX: z.coerce.number().int().min(1).max(1_000).default(100),
+    // Named versions allowed per document, so the history cannot be filled without limit.
+    SYNC_VERSION_NAMED_MAX: z.coerce.number().int().min(1).max(1_000).default(200),
+
     // --- Who may connect (ADR 0008, ADR 0009) ---
     // Where the public keys that verify tickets are published (Django's /.well-known/jwks.json).
     SYNC_TICKET_JWKS_URL: z.string().regex(/^https?:\/\//, 'must be an http(s):// URL'),
@@ -126,6 +136,7 @@ export interface Config {
   storeMaxDebounceMs: number
   maxPayloadBytes: number
   saveRetry: { baseMs: number; maxMs: number }
+  versions: { autoIntervalMs: number; autoMax: number; namedMax: number }
   ticket: { jwksUrl: string; issuer: string; audience: string }
   allowedOrigins: readonly string[]
   redisUrl: string
@@ -177,6 +188,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     storeMaxDebounceMs: data.SYNC_STORE_MAX_DEBOUNCE_MS,
     maxPayloadBytes: data.SYNC_MAX_PAYLOAD_BYTES,
     saveRetry: { baseMs: data.SYNC_SAVE_RETRY_BASE_MS, maxMs: data.SYNC_SAVE_RETRY_MAX_MS },
+    versions: {
+      autoIntervalMs: data.SYNC_VERSION_AUTO_INTERVAL_SECONDS * 1000,
+      autoMax: data.SYNC_VERSION_AUTO_MAX,
+      namedMax: data.SYNC_VERSION_NAMED_MAX,
+    },
     ticket: {
       jwksUrl: data.SYNC_TICKET_JWKS_URL,
       issuer: data.SYNC_TICKET_ISSUER,

@@ -20,6 +20,8 @@ Rules of the road:
 | [0009](0009-authorization-and-enforcement.md) | Roles, link access, and which component enforces which rule | Accepted |
 | [0010](0010-presence-server-decides-identity.md) | Presence: the server decides who is shown and what a cursor may say | Accepted |
 | [0011](0011-offline-copy-on-device.md) | Working offline: a copy on the device, when it is erased, and the service worker | Accepted |
+| [0012](0012-version-history.md) | Version history: automatic and named versions, restored as a forward edit | Accepted |
+| [0013](0013-export-in-the-browser.md) | Export: our own serializers in the browser, and PDF through the print dialog | Accepted |
 
 ## Template
 

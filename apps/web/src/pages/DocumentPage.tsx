@@ -1,6 +1,7 @@
 import { isDocumentId } from '@collab/editor-schema'
+import type { Editor } from '@tiptap/core'
 import { useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation, useParams } from 'react-router'
 
 import { ApiError } from '../api/client.ts'
@@ -14,6 +15,12 @@ import { PresenceBar } from '../collab/PresenceBar.tsx'
 import { usePresence } from '../collab/presence.ts'
 import { StatusBar } from '../collab/StatusBar.tsx'
 import { useCollabDocument, type AccessProblem } from '../collab/useCollabDocument.ts'
+import { ExportMenu } from '../export/ExportMenu.tsx'
+import { formatWhen } from '../history/format.ts'
+import { HistoryPanel } from '../history/HistoryPanel.tsx'
+import type { Version } from '../history/protocol.ts'
+import { useHistoryClient, useRestoreNotice, useVersionHistory, type RestoredNotice } from '../history/useVersionHistory.ts'
+import { VersionPreview } from '../history/VersionPreview.tsx'
 import { forgetDocument } from '../offline/localStore.ts'
 import { ShareDialog } from '../share/ShareDialog.tsx'
 import { DocumentProblemPage, InvalidLinkPage, problemFromError } from './ErrorPages.tsx'
@@ -110,6 +117,27 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
   // can change a role while the document is open, and the connection comes back with the new one.
   const readOnly = collab.readOnly ?? !canEditContent(document.role)
 
+  // --- Version history and export -------------------------------------------------------------
+  // The editor is only ever read at the moment a format is chosen, so a ref is enough: nothing has to
+  // re-render when it changes.
+  const liveEditor = useRef<Editor | null>(null)
+  const setLiveEditor = useCallback((editor: Editor | null) => {
+    liveEditor.current = editor
+  }, [])
+  const getLiveContent = useCallback(() => liveEditor.current?.getJSON() ?? null, [])
+
+  const connected = collab.status === 'connected' && collab.synced
+  const historyClient = useHistoryClient(collab.provider, connected)
+  const restored = useRestoreNotice(historyClient)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [previewing, setPreviewing] = useState<Version | null>(null)
+  // History is for people who can edit. If the server changes this person's access to read-only while
+  // the panel is open, it simply stops showing: nothing needs to be "closed" by an effect.
+  const canUseHistory = !readOnly && collab.ready && collab.provider !== null
+  const panelOpen = historyOpen && canUseHistory
+  const preview = canUseHistory ? previewing : null
+  const history = useVersionHistory(document.id, historyClient, connected, panelOpen)
+
   // When the granted access changes mid-session, refresh the REST copy (role badge, share button).
   const previouslyReadOnly = useRef<boolean | null>(null)
   useEffect(() => {
@@ -160,7 +188,50 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
             savedOnDevice={collab.localCopy === 'active'}
           />
         )}
-        <CollabEditor ydoc={collab.ydoc} provider={collab.provider} userName={me.data?.display_name ?? 'Anonymous'} readOnly={readOnly} />
+        <div className={panelOpen ? 'workspace workspace-with-panel' : 'workspace'}>
+          <div className="workspace-main">
+            {restored.notice !== null && <RestoredBanner notice={restored.notice} onDismiss={restored.dismiss} />}
+            {/* Hidden, not unmounted, while a past version is shown: nothing is torn down, and the
+                person's place in the document is where they left it. */}
+            <div hidden={preview !== null}>
+              <CollabEditor
+                ydoc={collab.ydoc}
+                provider={collab.provider}
+                userName={me.data?.display_name ?? 'Anonymous'}
+                readOnly={readOnly}
+                onEditor={setLiveEditor}
+              />
+            </div>
+            {preview !== null && historyClient !== null && (
+              <VersionPreview
+                documentId={document.id}
+                client={historyClient}
+                version={preview}
+                documentTitle={document.title}
+                connected={connected}
+                canRestore={canUseHistory}
+                onBack={() => setPreviewing(null)}
+                onRestored={() => {
+                  setPreviewing(null)
+                  history.refresh()
+                }}
+              />
+            )}
+          </div>
+          {panelOpen && (
+            <HistoryPanel
+              history={history}
+              client={historyClient}
+              connected={connected}
+              hasUnsyncedChanges={collab.hasUnsyncedChanges}
+              canDelete={document.role === 'owner'}
+              openVersionId={preview?.id ?? null}
+              onOpenVersion={setPreviewing}
+              onDeleted={(id) => setPreviewing((current) => (current?.id === id ? null : current))}
+              onClose={() => setHistoryOpen(false)}
+            />
+          )}
+        </div>
       </>
     )
   } else {
@@ -171,6 +242,17 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
     <>
       <AppHeader>
         {!lostAccess && collab.synced && <PresenceBar {...presence} />}
+        {!lostAccess && collab.ready && preview === null && <ExportMenu getContent={getLiveContent} title={document.title} />}
+        {canUseHistory && !lostAccess && (
+          <button
+            type="button"
+            className="button"
+            aria-expanded={panelOpen}
+            onClick={() => setHistoryOpen((open) => !open)}
+          >
+            History
+          </button>
+        )}
         <CopyLinkButton />
         {document.role === 'owner' && (
           <button type="button" className="button" onClick={() => setSharing(true)}>
@@ -196,6 +278,21 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
 
       {sharing && <ShareDialog document={document} onClose={() => setSharing(false)} />}
     </>
+  )
+}
+
+/**
+ * Shown to EVERYONE connected (viewers included) when someone restores an earlier version: the text
+ * on their screen has just changed under them, and they should know why.
+ */
+function RestoredBanner({ notice, onDismiss }: { notice: RestoredNotice; onDismiss: () => void }) {
+  return (
+    <p className="banner banner-info" role="status">
+      {notice.by} restored the document to the version from {formatWhen(notice.capturedAt)}.{' '}
+      <button type="button" className="button" onClick={onDismiss}>
+        Dismiss
+      </button>
+    </p>
   )
 }
 
