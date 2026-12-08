@@ -31,13 +31,15 @@ def _client() -> redis.Redis:
     )
 
 
-def _publish(message: str) -> None:
+def _publish(message: str, channel: str | None = None) -> None:
+    channel = channel or settings.PERMISSION_EVENTS_CHANNEL
     try:
-        _client().publish(settings.PERMISSION_EVENTS_CHANNEL, message)
+        _client().publish(channel, message)
     except redis.RedisError:
         logger.warning(
-            "could not publish a permission change; open connections keep their old access "
-            "until the sync service's maximum connection age expires",
+            "could not publish to %s; the sync service will not hear about this change until its "
+            "next refresh (permissions: the maximum connection age; comments: the next reload)",
+            channel,
             exc_info=True,
         )
 
@@ -53,3 +55,18 @@ def publish_permission_changed(document_id: uuid.UUID, user_id: uuid.UUID | None
     # Only announce a change once it is really committed; otherwise a rolled-back request
     # would kick people off for nothing.
     transaction.on_commit(lambda: _publish(message))
+
+
+def publish_comments_changed(document_id: uuid.UUID) -> None:
+    """The comments on this document changed: tell the people who may read comments (and only
+    them) to reload them.
+
+    The message carries NO comment content, only the document id, so nothing is disclosed to a
+    connection that should not see comments even if the filtering were wrong; the browser then
+    asks the API, which checks the caller's role. Like permission events it is sent only after the
+    change committed, and a Redis outage never fails the request: other people simply see the
+    change on their next reload.
+    """
+    message = json.dumps({"documentId": str(document_id)})
+    channel: str = settings.COMMENT_EVENTS_CHANNEL
+    transaction.on_commit(lambda: _publish(message, channel))

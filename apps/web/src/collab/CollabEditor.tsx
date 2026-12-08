@@ -4,9 +4,10 @@ import type { Editor } from '@tiptap/core'
 import Collaboration from '@tiptap/extension-collaboration'
 import CollaborationCaret from '@tiptap/extension-collaboration-caret'
 import { EditorContent, useEditor } from '@tiptap/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type * as Y from 'yjs'
 
+import { CommentHighlights, type CommentHighlightsOptions } from '../comments/highlights.ts'
 import { NEUTRAL_COLOR } from './presence.ts'
 import { Toolbar } from './Toolbar.tsx'
 
@@ -21,6 +22,10 @@ import { Toolbar } from './Toolbar.tsx'
  *
  * `provider` lets the editor draw other people's cursors and selections. It publishes this person's
  * cursor too, but the NAME and COLOUR others see are decided by the server, whatever this says.
+ *
+ * The comment highlights are always installed. With nothing to paint they cost nothing, and installing
+ * them unconditionally means the editor is not rebuilt (and nobody's place lost) when someone's access to
+ * comments changes mid-session. What they paint, and what a click on one does, is the page's business.
  */
 export function CollabEditor({
   ydoc,
@@ -28,6 +33,8 @@ export function CollabEditor({
   userName,
   readOnly,
   onEditor,
+  commentCallbacks,
+  children,
 }: {
   ydoc: Y.Doc
   provider: HocuspocusProvider | null
@@ -35,6 +42,14 @@ export function CollabEditor({
   readOnly: boolean
   /** Told which editor is showing (and `null` when it goes away), so the page can export what is on screen. */
   onEditor?: (editor: Editor | null) => void
+  /**
+   * Told when a comment highlight is clicked, and where each thread's words were found. It must be STABLE
+   * (the same object every render): the editor is built once and holds it, and a different object builds a
+   * new editor. If nothing is ever highlighted, the callbacks are simply never called.
+   */
+  commentCallbacks?: CommentHighlightsOptions
+  /** Drawn inside the editor's frame, over the text (the "Add comment" button). */
+  children?: ReactNode
 }) {
   const [contentError, setContentError] = useState<string | null>(null)
   const editable = !readOnly && contentError === null
@@ -47,6 +62,7 @@ export function CollabEditor({
         // The caret plugin binds to the provider's awareness when it is created, so a new provider
         // (after "Try again") needs a new editor; the dependency list below does that.
         ...(provider ? [CollaborationCaret.configure({ provider, user: { name: userName, color: NEUTRAL_COLOR } })] : []),
+        CommentHighlights.configure(commentCallbacks),
       ],
       // Tiptap normally injects a <style> element into <head> at runtime. Our Content-Security-Policy
       // (rightly) refuses inline <style> elements, so that would be blocked and the editor would
@@ -74,7 +90,7 @@ export function CollabEditor({
         },
       },
     },
-    [ydoc, provider],
+    [ydoc, provider, commentCallbacks],
   )
 
   // The server can change a connection's access mid-session (the owner changes a role and the
@@ -103,6 +119,7 @@ export function CollabEditor({
       )}
       {editable && <Toolbar editor={editor} />}
       <EditorContent editor={editor} />
+      {children}
     </div>
   )
 }

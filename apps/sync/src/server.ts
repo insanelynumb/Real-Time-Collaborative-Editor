@@ -10,6 +10,7 @@ import * as Y from 'yjs'
 import { clientAddress, isAllowedOrigin } from './auth/request.js'
 import { canWriteContent, TicketError, verifyTicket } from './auth/ticket.js'
 import type { Config } from './config.js'
+import { notifyCommentsChanged, type CommentEvents } from './comments.js'
 import { CLOSE_TOO_MANY_MESSAGES, dropConnections, dropExpiredConnections } from './connections.js'
 import type { ConnectionContext } from './context.js'
 import type { DocumentStore } from './db/document-store.js'
@@ -50,6 +51,8 @@ export interface SyncAppOptions {
   ticketKeys: JWTVerifyGetKey
   /** Where "someone's access changed" messages come from. In production: Redis. */
   permissionEvents: PermissionEvents
+  /** Where "the comments on a document changed" messages come from. In production: Redis. */
+  commentEvents: CommentEvents
   /** Overridable so tests can control time. */
   clock?: () => number
   /** How often connections past their deadline are closed. */
@@ -120,6 +123,7 @@ export function createSyncApp({
   checkDatabase,
   ticketKeys,
   permissionEvents,
+  commentEvents,
   clock = Date.now,
   sweepIntervalMs = 5_000,
 }: SyncAppOptions): SyncApp {
@@ -381,6 +385,18 @@ export function createSyncApp({
         }
       })
 
+      // "The comments on a document changed": tell the connections that may read comments. (After a
+      // Redis outage, `'all'` tells every open document, since a change may have been missed.)
+      await commentEvents.start((event) => {
+        const told = notifyCommentsChanged(server.hocuspocus, event, logger)
+        if (told > 0) {
+          logger.debug(
+            event === 'all' ? { told } : { told, documentName: event.documentId },
+            'comments changed: connections told to reload them',
+          )
+        }
+      })
+
       timers = [
         setInterval(() => {
           const closed = dropExpiredConnections(server.hocuspocus, clock())
@@ -401,6 +417,7 @@ export function createSyncApp({
       logger.info({ reason }, 'shutting down')
       for (const timer of timers) clearInterval(timer)
       await permissionEvents.stop()
+      await commentEvents.stop()
 
       let timer: NodeJS.Timeout | undefined
       const timeout = new Promise<'timeout'>((resolve) => {

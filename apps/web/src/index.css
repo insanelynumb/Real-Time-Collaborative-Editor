@@ -812,6 +812,173 @@ input.doc-heading:focus-visible {
   }
 }
 
+/* ---- comments ---------------------------------------------------------------------- */
+/* The frame the "Add comment" button is positioned against. */
+.editor {
+  position: relative;
+}
+
+/* The words a thread is about. Painted by a ProseMirror decoration: never part of the document itself. */
+.comment-highlight {
+  background: rgba(255, 200, 0, 0.28);
+  border-bottom: 2px solid rgba(230, 160, 0, 0.7);
+  cursor: pointer;
+}
+
+.comment-highlight-active {
+  background: rgba(255, 200, 0, 0.55);
+}
+
+/* The words being commented on, while the comment is still being written. */
+.comment-draft {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.selection-bubble {
+  position: absolute;
+  z-index: 5;
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+.comments-panel {
+  position: sticky;
+  top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-height: calc(100vh - 2rem);
+  padding: 0.75rem;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.panel-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.comment-start,
+.new-thread,
+.body-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.comment-start .hint,
+.comment-start .form-error {
+  margin: 0;
+}
+
+.body-form textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  resize: vertical;
+}
+
+.body-form .hint,
+.body-form .form-error {
+  margin: 0;
+}
+
+.body-form-actions,
+.thread-actions,
+.comment-actions,
+.thread-confirm,
+.comment-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.comment-tabs .button[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--bg-soft);
+}
+
+.thread-list,
+.comment-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.thread-list {
+  gap: 0.6rem;
+}
+
+.comment-list {
+  gap: 0.5rem;
+}
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.thread-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.thread-quote,
+.thread-quote-static {
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  border: 0;
+  border-left: 3px solid rgba(230, 160, 0, 0.8);
+  background: var(--bg-soft);
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  font-style: italic;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.thread-quote {
+  cursor: pointer;
+}
+
+.thread-note,
+.comment-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.comment-body {
+  margin: 0.15rem 0 0.25rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ---- printing ("Export > PDF") ---------------------------------------------------- */
 /* Leave only the document: no header, toolbar, panels, banners or buttons, and no frame around the
    text. The browser's print dialog does the rest ("Save as PDF"). */
@@ -821,11 +988,20 @@ input.doc-heading:focus-visible {
   .status,
   .banner,
   .history-panel,
+  .comments-panel,
+  .selection-bubble,
   .preview-bar,
   .export-menu,
   .copy-feedback,
   .share-dialog {
     display: none !important;
+  }
+
+  /* Comments are discussion about the document, not part of it: the page prints without their marks. */
+  .comment-highlight,
+  .comment-draft {
+    border-bottom: 0;
+    background: none;
   }
 
   .page,

@@ -15,8 +15,9 @@ The browser holds a CRDT copy of the document (a Yjs `Y.Doc`). The editor (Tipta
 │ React app (Vite + TypeScript)                            built    │
 │  ├─ TanStack Query ───────────► REST /api: login, documents,      │
 │  │                                sharing, tickets       built    │
-│  │                              comments                 Phase 3C │
+│  │                              comments                 built    │
 │  ├─ History panel + version preview (editors, owners)    built    │
+│  ├─ Comments panel + highlights (commenters and up)      built    │
 │  ├─ Export: HTML, Markdown, text, PDF (print), in-browser built   │
 │  └─ Tiptap editor                                        built    │
 │      ├─ ProseMirror (schema from @collab/editor-schema)  built    │
@@ -37,17 +38,19 @@ Django API (control plane)  built       Sync service (data plane)  built
   tickets: EdDSA JWTs + /.well-known/    drops connections when access changes,
     jwks.json                            retries failed saves, loads/stores
   publishes "access changed" to Redis    documents, graceful shutdown
-  Phase 3C: comments                     owns its schema + migrations
-                                         rewrites every presence update
-                                         (who/where: server decides)
+  comments: threads, anchors, rules      owns its schema + migrations
+    (ADR 0014); publishes "comments      rewrites every presence update
+    changed" to Redis                    (who/where: server decides)
                                          version history: snapshots, preview,
                                          restore, over stateless messages
+                                         tells commenters and up "comments
+                                         changed" (a notice, no content)
         │   ▲                                    │  ▲
         │   └──── JWKS (public key) ─────────────┘  │ subscribes to
-        │                                            │ "access changed"
-        └──────────► PostgreSQL ◄────────────────────┘     built
+        │                                            │ "access changed" and
+        └──────────► PostgreSQL ◄────────────────────┘ "comments changed"
                      Redis: Django cache and rate limits, the permission
-                     channel (built); multi-node fan-out (Phase 4)
+                     and comments channels (built); multi-node fan-out (Phase 4)
 ```
 
 ## 3. Six invariants
@@ -68,14 +71,15 @@ These are the rules that keep the design coherent. Break one only with a new ADR
 | Users, login, sessions (built) | Live `Y.Doc` per open document (built) |
 | Document list, titles (built) | Merging and broadcasting updates (built) |
 | Sharing, roles, link settings (built); invites by email (not built: needs email) | Presence: rewrites every cursor / "who is here" update so the server decides name, colour and ownership (built, [ADR 0010](adr/0010-presence-server-decides-identity.md)) |
-| Comment threads, notifications (Phase 3C) | Debounced persistence, retry of failed saves (built) |
+| Comment threads: text, anchors, rules, limits (built, [ADR 0014](adr/0014-comments.md)); notifications by email (not built: needs email) | Debounced persistence, retry of failed saves (built) |
 | Issuing WebSocket tickets, publishing the key set (built) | Ticket verification, Origin check, read-only enforcement (built) |
 | Search, audit log (later) | Close connections on permission change (built) |
 | | Version history: automatic and named snapshots, preview, restore, owner-only delete (built, [ADR 0012](adr/0012-version-history.md)) |
+| | A content-free "comments changed" notice, sent only to commenters and up (built, [ADR 0014](adr/0014-comments.md)) |
 
-Export is neither: it runs in the browser on what the person can already read ([ADR 0013](adr/0013-export-in-the-browser.md)).
+Export is neither: it runs in the browser on what the person can already read ([ADR 0013](adr/0013-export-in-the-browser.md)). Neither are the **highlights**: each browser paints them from the stored anchors and never writes them to the shared document.
 
-## 5. What exists today (Phase 3B)
+## 5. What exists today (Phase 3C)
 
 | Piece | State |
 |---|---|
@@ -95,11 +99,12 @@ Export is neither: it runs in the browser on what the person can already read ([
 | Legacy Quill data imported (`make import-legacy`), then given an owner (`make adopt-document`) | built |
 | **Version history** (Phase 3B): the server keeps the state a save replaces as an automatic version (at most one per 10 minutes by default), people can save **named** versions, preview any version read-only, **restore** one (as a forward edit that merges with live typing, after saving the current text as a safety version) and, for owners, delete one. Editors and owners only; everyone is told when a restore happens ([ADR 0012](adr/0012-version-history.md)) | built |
 | **Export** (Phase 3B): HTML (a self-contained page with a no-script policy), Markdown, plain text, and PDF through the print dialog; of the live document or of a past version; every value is allowlisted and every text escaped ([ADR 0013](adr/0013-export-in-the-browser.md)) | built |
+| **Comments** (Phase 3C): select words and start a thread; replies, edits, resolve and reopen, deletes; the words are highlighted for everyone who may see comments and stay attached while others type (Yjs relative positions, with the quoted words as a fallback); commenters, editors and owners only, and only with an account; changes appear live through a content-free notice ([ADR 0014](adr/0014-comments.md)) | built |
 | `GET /healthz`, `GET /readyz` on the API (Postgres + Redis) and the sync service (Postgres, fails while draining) | built |
-| End-to-end script against the running stack (`make e2e`, 65 checks, including version history) | built |
+| End-to-end script against the running stack (`make e2e`, 107 checks, including version history and comments) | built |
 | CI: lint, type-check, tests (sync and API against real Postgres and Redis), migrations check, Django deploy checklist, container smoke test (including the service worker), e2e | built (not yet run on GitHub) |
 | Email verification, password reset, change password, inviting people who have no account | not built (needs outgoing email) |
-| Comments | Phase 3C |
+| @mentions and email notifications for comments | not built (needs outgoing email) |
 | Compaction of stored state, multi-node routing, load tests | Phase 4 |
 
 ## 6. Key flows
@@ -124,6 +129,8 @@ Export is neither: it runs in the browser on what the person can already read ([
 
 **Export (Phase 3B).** In the browser, from the document on screen or a previewed version: a serializer per format walks the ProseMirror JSON, every attribute value passes an allowlist, every text is escaped, and the file is handed to the browser as a download. PDF is the print dialog with a print stylesheet. See [ADR 0013](adr/0013-export-in-the-browser.md).
 
+**Comment on some words (Phase 3C).** A commenter selects words (the browser's own selection, which also works in a read-only editor) and presses *Add comment*. The page turns the selection into two Yjs relative positions (`anchorFromSelection`; the start hangs right, the end hangs left) plus the words themselves, shows a draft with the words marked, and on send posts `{anchor, quote, body}` to `POST /api/documents/<id>/threads` with the CSRF token. Django checks the account, the role (`403 comments_forbidden` for a viewer), the anchor's *shape* and the text, then, **under a row lock on the document**, checks the limits, writes the thread and its first comment, and after commit publishes `{documentId}` on `collab:comments-changed`. Each sync node sends `{"type":"comments.changed"}` to the commenter-and-up, signed-in connections on that document. Their pages wait 250 ms (a burst is one request) and re-fetch the list; the REST call is what decides what each person may see. The editor paints a decoration over each open thread's words: found through the anchor, or, if Yjs has re-created the text (a heading made from a paragraph, say), found again by a unique match of the quoted words and marked approximate, or reported lost. A local edit moves the highlights by ProseMirror's position mapping, a remote edit re-resolves them from Yjs, and a pause after typing re-checks them. Nothing is written to the shared document. See [ADR 0014](adr/0014-comments.md).
+
 **Rolling deploy.** SIGTERM → readiness fails → connections close → pending saves flush (bounded by a timeout) → exit. Clients reconnect elsewhere and re-sync.
 
 ## 7. Failure behaviour
@@ -141,6 +148,10 @@ Rows marked **verified** were exercised by automated tests and, where noted, a r
 | Someone types while a restore is saving its safety copy | The copy is saved again, so it contains their text; after 3 tries the restore is refused as `busy` and changes nothing | **Verified** against a real server with real Tiptap editors, including a mutation check that removes the "did anything change?" test |
 | A client sends malformed, oversized or forged version requests | Answered with an error or ignored; the server keeps running; another document's version ids are never reachable | **Verified** (21 hostile messages, role and isolation tests). Hocuspocus does not await the handler, so a throw would exit the process: the handler catches everything |
 | The database fails during a history request | The request answers "unavailable"; editing is unaffected; a restore whose safety copy cannot be saved is not applied | **Verified** |
+| A comment notice is lost (Redis is down, or the page's connection was down when it was sent) | The page keeps showing the list it last fetched, which can be stale: nothing polls and nothing refetches when the window regains focus. The list is fetched again when the connection (or the browser's network) comes back, and on reload; a person's own write updates their own thread at once | By design: the notice only says "ask again" and carries no data, so missing one can delay a view but never show anything wrong or private. Reconnect-refetch is **verified** in a unit test; a Redis outage during a write was not tested |
+| Saving a comment fails (network, server error, rate limit, a limit reached) | The text stays in the box with the server's reason, and can be sent again; the document and the other comments are untouched | **Verified** in the page tests, including the 422, 409 and 429 answers. A request that is still in flight when the panel is closed finishes and clears its draft (a regression test for that) |
+| A comment's anchor cannot be resolved (the words were deleted, or Yjs re-created them) | The thread is found again by its quoted words if they appear exactly once in one block (marked approximate); otherwise it is shown without a highlight, with its quote | **Verified** with real Tiptap editors synced through Yjs (heading conversion, deletion, ambiguity, hostile anchors) |
+| Someone is demoted to viewer while the panel is open | The panel, the draft, the highlights and the cached list disappear on the next ticket; the API refuses them at once (`403 comments_forbidden`) and the sync service stops sending them notices | **Verified** (end to end for the API and the notices; in the page tests for what is shown) |
 | Postgres down | Saves fail | **Verified.** The failed document is kept in memory and retried with backoff; it cannot be unloaded while unsaved, even if every client leaves; the shutdown flush tries once more |
 | Network partition between a client and the server | The client keeps editing; the provider reconnects by itself | **Verified** by a fuzz test that cuts and restores real connections (150 seeds) |
 | Redis down | Open sessions keep editing, but access changes are not pushed to sync nodes, and Django's login, registration, document creation and **ticket** endpoints fail with a server error, because their rate limiter needs Redis and fails closed (not covered by a test; `/readyz` reports it) | The connection-age limit bounds how stale a permission can be; on reconnect a node closes every connection so nothing stays stale. Failing closed means an outage cannot become an unlimited-password-guessing window; the cost is that reconnects cannot get tickets until Redis returns |
@@ -166,7 +177,7 @@ document_versions (id uuid pk, document_id uuid, kind 'auto'|'named'|'before-res
                    created_by_name, captured_at (when the content was current), created_at)
                                                      -- ADR 0012. No foreign key, like document_state.
 
--- Owned by Django: built (apps/api/accounts, apps/api/documents)
+-- Owned by Django: built (apps/api/accounts, apps/api/documents, apps/api/comments)
 accounts_user       (id uuid pk, email unique, display_name, password (Argon2), is_active, is_staff,
                      is_superuser, date_joined, last_login)
 documents_document  (id uuid pk, title, owner_id -> accounts_user, link_access, created_at,
@@ -174,6 +185,13 @@ documents_document  (id uuid pk, title, owner_id -> accounts_user, link_access, 
 documents_membership(id, document_id -> documents_document, user_id -> accounts_user, role,
                      created_at)                   -- role: viewer | commenter | editor
                                                    -- UNIQUE (document_id, user_id)
+comments_commentthread(id uuid pk, document_id -> documents_document (cascade), anchor jsonb,
+                     quote (1-300 chars), created_by_id -> accounts_user (set null), created_at,
+                     resolved_at, resolved_by_id -> accounts_user (set null))
+                                                   -- ADR 0014. anchor = two Yjs relative positions,
+                                                   -- validated, never interpreted by Django
+comments_comment    (id uuid pk, thread_id -> comments_commentthread (cascade), author_id ->
+                     accounts_user (set null), body (1-2000 chars, CHECK), created_at, edited_at)
 
 -- On the device (the browser), for signed-in people only: ADR 0011. Erased on sign out.
 IndexedDB     collab:v1:doc:<userId>:<documentId>   the Yjs updates of one document (y-indexeddb)
@@ -183,7 +201,7 @@ localStorage  collab:v1:me                          who is signed in
 Cache Storage the app's own files (index.html, JS, CSS), kept by the service worker. Never /api.
 
 -- Planned
-comment_threads / comments / audit_log                                                     -- Phase 3C and later
+audit_log                                                                                  -- later
 document_text     (document_id pk, body, updated_at)                                       -- derived, for search
 ```
 

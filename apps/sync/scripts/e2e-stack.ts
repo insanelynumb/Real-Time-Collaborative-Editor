@@ -448,6 +448,138 @@ try {
   }
   await pause(800)
   check('junk on the history channel does not hurt the server', (await ask(hBob, 'versions.list')).type === 'versions.ok' && (await handshake(ORIGIN)) === 101)
+
+  step('11. Comments: who may use them, the whole life of a thread, and the live notices')
+  const carol = new Session()
+  const carolUser = await carol.registerAndLogin('Carol')
+  const commentsDoc = String(at((await alice.request('POST', '/api/documents', { title: 'Comments' })).json, 'id'))
+  const threadsUrl = `/api/documents/${commentsDoc}/threads`
+  await alice.request('POST', `/api/documents/${commentsDoc}/members`, { email: bobUser.email, role: 'commenter' })
+  await alice.request('POST', `/api/documents/${commentsDoc}/members`, { email: carolUser.email, role: 'viewer' })
+  await alice.request('PATCH', `/api/documents/${commentsDoc}`, { link_access: 'view' })
+
+  const cAlice = track(open(commentsDoc, ticketFrom(alice, commentsDoc)))
+  const cBob = track(open(commentsDoc, ticketFrom(bob, commentsDoc)))
+  const cCarol = track(open(commentsDoc, ticketFrom(carol, commentsDoc)))
+  const cVisitor = track(open(commentsDoc, ticketFrom(new Session(), commentsDoc)))
+  check('an owner, a commenter, a viewer and a link visitor connect', await waitFor(() => [cAlice, cBob, cCarol, cVisitor].every((c) => c.synced()), 'all four to sync'))
+  write(cAlice, { type: 'doc', content: [paragraph('Hello brave new world')] })
+  check('the commenter sees the text', await waitFor(() => contentOf(cBob.ydoc) === canonical({ type: 'doc', content: [paragraph('Hello brave new world')] }), 'the text'))
+
+  // An anchor made the way the browser makes one: two Yjs relative positions, around "brave new".
+  const textOf = (client: Client) => (client.ydoc.getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement).get(0) as Y.XmlText
+  const plain = (position: Y.RelativePosition): Record<string, unknown> => Y.relativePositionToJSON(position) as Record<string, unknown>
+  const anchor = {
+    start: plain(Y.createRelativePositionFromTypeIndex(textOf(cAlice), 6, 0)),
+    end: plain(Y.createRelativePositionFromTypeIndex(textOf(cAlice), 15, -1)),
+  }
+  const notices = (client: Client) => client.stateless().filter((text) => text === '{"type":"comments.changed"}').length
+  const rangeIn = (client: Client, stored: unknown): [number, number] | null => {
+    const start = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(at(stored, 'start')), client.ydoc)
+    const end = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(at(stored, 'end')), client.ydoc)
+    return start === null || end === null ? null : [start.index, end.index]
+  }
+  const listed = async (session: Session): Promise<Array<Record<string, unknown>>> => {
+    const answer = await session.request('GET', threadsUrl)
+    return Array.isArray(answer.json) ? (answer.json as Array<Record<string, unknown>>) : []
+  }
+
+  step('11a. Who may')
+  const strangerReply = await new Session().request('GET', threadsUrl)
+  check('a signed-out visitor is told to sign in', strangerReply.status === 401)
+  const viewerRead = await carol.request('GET', threadsUrl)
+  check('a viewer may not read the discussion, and the reason says so', viewerRead.status === 403 && at(viewerRead.json, 'code') === 'comments_forbidden')
+  const viewerWrite = await carol.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'sneaky' })
+  check('nor write to it', viewerWrite.status === 403 && at(viewerWrite.json, 'code') === 'comments_forbidden')
+  check('a commenter may read it (empty so far)', (await bob.request('GET', threadsUrl)).status === 200 && (await listed(bob)).length === 0)
+
+  step('11b. A thread, from the first comment to the last')
+  const noticesBefore = { alice: notices(cAlice), bob: notices(cBob), carol: notices(cCarol), visitor: notices(cVisitor) }
+  const made = await alice.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'Is this the right word?' })
+  const threadId = String(at(made.json, 'id'))
+  check('the owner starts a thread on some words', made.status === 201 && at(made.json, 'quote') === 'brave new' && at(made.json, 'mine') === true)
+  check('it is signed with her display name', at(made.json, 'comments', '0', 'author_name') === 'Alice')
+  check('no email address or account id appears anywhere in the reply', !JSON.stringify(made.json).includes(aliceUser.email) && !JSON.stringify(made.json).includes(aliceUser.id))
+  check('the commenter sees it, and it is not theirs', (await listed(bob)).some((t) => t.id === threadId && t.mine === false))
+  check('the stored anchor still points at the words, after the round trip', JSON.stringify(rangeIn(cAlice, at(made.json, 'anchor'))) === '[6,15]')
+
+  textOf(cAlice).insert(0, 'Well, ')
+  check('and keeps pointing at them, in every browser, after text is added in front', await waitFor(() => JSON.stringify(rangeIn(cBob, at(made.json, 'anchor'))) === '[12,21]' && JSON.stringify(rangeIn(cAlice, at(made.json, 'anchor'))) === '[12,21]', 'the anchor to move'))
+
+  check('the owner and the commenter are told something changed', await waitFor(() => notices(cAlice) > noticesBefore.alice && notices(cBob) > noticesBefore.bob, 'the notices'))
+  await pause(500)
+  check('the viewer and the link visitor are not told anything', notices(cCarol) === noticesBefore.carol && notices(cVisitor) === noticesBefore.visitor)
+
+  const answered = await bob.request('POST', `${threadsUrl}/${threadId}/comments`, { body: 'Maybe "brave" alone?' })
+  const bobsCommentId = String(at(answered.json, 'comments', '1', 'id'))
+  check('the commenter replies', answered.status === 201 && Array.isArray(at(answered.json, 'comments')) && (at(answered.json, 'comments') as unknown[]).length === 2)
+  check('and the reply is theirs', at(answered.json, 'comments', '1', 'mine') === true && at(answered.json, 'comments', '1', 'author_name') === 'Bob')
+
+  const resolved = await bob.request('PATCH', `${threadsUrl}/${threadId}`, { resolved: true })
+  check('the commenter resolves the thread, and it says who did', at(resolved.json, 'resolved') === true && at(resolved.json, 'resolved_by_name') === 'Bob')
+  const reopened = await alice.request('PATCH', `${threadsUrl}/${threadId}`, { resolved: false })
+  check('the owner reopens it', at(reopened.json, 'resolved') === false && at(reopened.json, 'resolved_by_name') === null)
+
+  const edited = await bob.request('PATCH', `${threadsUrl}/${threadId}/comments/${bobsCommentId}`, { body: 'Maybe just "brave"?' })
+  check('the author edits their own comment, and it is marked edited', edited.status === 200 && at(edited.json, 'comments', '1', 'body') === 'Maybe just "brave"?' && at(edited.json, 'comments', '1', 'edited_at') !== null)
+  const hijack = await alice.request('PATCH', `${threadsUrl}/${threadId}/comments/${bobsCommentId}`, { body: 'Words in Bob’s mouth' })
+  check('nobody else may edit it, not even the owner', hijack.status === 403 && at(hijack.json, 'code') === 'not_author')
+
+  const bobDeletesAlices = await bob.request('DELETE', `${threadsUrl}/${threadId}/comments/${String(at(made.json, 'comments', '0', 'id'))}`)
+  check('a commenter may not delete someone else’s comment', bobDeletesAlices.status === 403 && at(bobDeletesAlices.json, 'code') === 'not_allowed')
+  const bobDeletesThread = await bob.request('DELETE', `${threadsUrl}/${threadId}`)
+  check('nor a thread they did not start', bobDeletesThread.status === 403 && at(bobDeletesThread.json, 'code') === 'not_allowed')
+  check('the owner deletes a comment that is not hers', (await alice.request('DELETE', `${threadsUrl}/${threadId}/comments/${bobsCommentId}`)).status === 204 && ((await listed(alice)).find((t) => t.id === threadId)?.comments as unknown[]).length === 1)
+
+  const second = await bob.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'A thread of my own' })
+  const secondId = String(at(second.json, 'id'))
+  check('a commenter starts a thread', second.status === 201 && at(second.json, 'mine') === true)
+  check('and may delete it, which removes the thread with it', (await bob.request('DELETE', `${threadsUrl}/${secondId}`)).status === 204 && !(await listed(alice)).some((t) => t.id === secondId))
+  const lastOne = await alice.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'Only comment' })
+  const lastId = String(at(lastOne.json, 'id'))
+  check('deleting the last comment of a thread deletes the thread', (await alice.request('DELETE', `${threadsUrl}/${lastId}/comments/${String(at(lastOne.json, 'comments', '0', 'id'))}`)).status === 204 && !(await listed(alice)).some((t) => t.id === lastId))
+
+  step('11c. What the server refuses')
+  const refusal = async (body: Record<string, unknown>) => (await alice.request('POST', threadsUrl, body)).status
+  check('an empty comment is refused', (await refusal({ anchor, quote: 'brave new', body: '   ' })) === 422)
+  check('an anchor with no positions is refused', (await refusal({ anchor: { start: {}, end: {} }, quote: 'x', body: 'hi' })) === 422)
+  check('an anchor with unknown keys is refused', (await refusal({ anchor: { start: { ...anchor.start, extra: 1 }, end: anchor.end }, quote: 'x', body: 'hi' })) === 422)
+  check('an anchor with absurd numbers is refused', (await refusal({ anchor: { start: { item: { client: -1, clock: 0 } }, end: { item: { client: 1, clock: 1e20 } } }, quote: 'x', body: 'hi' })) === 422)
+  check('a quote of nothing is refused', (await refusal({ anchor, quote: '   ', body: 'hi' })) === 422)
+  const html = await alice.request('POST', threadsUrl, { anchor, quote: 'brave new', body: '<script>alert(1)</script> & "quotes"' })
+  check('markup is kept as plain text, to be shown as text', at(html.json, 'comments', '0', 'body') === '<script>alert(1)</script> & "quotes"')
+  const sneaky = await alice.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'Hi\u202E there\u200B!' })
+  check('direction overrides and zero-width characters are stripped', at(sneaky.json, 'comments', '0', 'body') === 'Hi there!')
+  await alice.request('DELETE', `${threadsUrl}/${String(at(html.json, 'id'))}`)
+  await alice.request('DELETE', `${threadsUrl}/${String(at(sneaky.json, 'id'))}`)
+
+  const standing = await alice.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'Stays for the next checks' })
+  const standingId = String(at(standing.json, 'id'))
+  const elsewhere = `/api/documents/${otherDocument}/threads/${standingId}`
+  check('a thread id from one document opens nothing in another', (await alice.request('PATCH', elsewhere, { resolved: true })).status === 404)
+  check('replies to nothing in another', (await alice.request('POST', `${elsewhere}/comments`, { body: 'hi' })).status === 404)
+  check('and deletes nothing in another', (await alice.request('DELETE', elsewhere)).status === 404)
+  check('the thread is untouched by all of that', (await listed(alice)).some((t) => t.id === standingId && t.resolved === false))
+
+  step('11d. Access follows the document’s sharing')
+  await alice.request('DELETE', `/api/documents/${commentsDoc}/members/${carolUser.id}`)
+  const viaViewLink = await carol.request('GET', threadsUrl)
+  check('a signed-in stranger with a view link is a viewer, and may not', viaViewLink.status === 403 && at(viaViewLink.json, 'code') === 'comments_forbidden')
+  await alice.request('PATCH', `/api/documents/${commentsDoc}`, { link_access: 'none' })
+  const noLink = await carol.request('GET', threadsUrl)
+  check('with the link switched off they have no access at all', noLink.status === 403 && at(noLink.json, 'code') === 'no_access')
+  await alice.request('PATCH', `/api/documents/${commentsDoc}`, { link_access: 'edit' })
+  const viaEditLink = await carol.request('POST', threadsUrl, { anchor, quote: 'brave new', body: 'Hello from an edit link' })
+  check('a signed-in stranger with an edit link counts as an editor, and may', viaEditLink.status === 201)
+  await alice.request('PATCH', `/api/documents/${commentsDoc}`, { link_access: 'none' })
+
+  const demotedNotices = notices(cBob)
+  await alice.request('PATCH', `/api/documents/${commentsDoc}/members/${bobUser.id}`, { role: 'viewer' })
+  const demoted = await bob.request('GET', threadsUrl)
+  check('a commenter demoted to viewer is refused at once', demoted.status === 403 && at(demoted.json, 'code') === 'comments_forbidden')
+  await alice.request('POST', `${threadsUrl}/${standingId}/comments`, { body: 'A comment after the demotion' })
+  await pause(800)
+  check('and stops hearing about new comments', notices(cBob) === demotedNotices)
 } catch (error) {
   failures += 1
   console.error('\nUnexpected failure:', error)

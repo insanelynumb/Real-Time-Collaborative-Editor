@@ -27,7 +27,7 @@ A person's effective role is the **most permissive** of: ownership, their member
 | editor | yes | yes | yes | no |
 | owner | yes | yes | yes | yes |
 
-`commenter` can read only for now; comments arrive in Phase 3.
+`commenter` can read the text but not change it; what a commenter *can* do (take part in the discussion) arrived in Phase 3C and is decided in [ADR 0014](0014-comments.md). The table above is about the **text**: comments have their own rules.
 
 **Who enforces what.**
 

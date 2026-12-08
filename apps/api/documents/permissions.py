@@ -76,3 +76,12 @@ def can_rename(role: Role) -> bool:
 def can_manage(role: Role) -> bool:
     """Sharing, link access and deletion."""
     return role is Role.OWNER
+
+
+def can_comment(role: Role) -> bool:
+    """May read and write comments.
+
+    Viewers never see comments (a product decision, ADR 0014): reading someone's discussion of a
+    document is a privilege above merely reading the document. Commenters, editors and owners may.
+    """
+    return role.rank >= Role.COMMENTER.rank

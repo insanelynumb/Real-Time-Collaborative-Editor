@@ -3,6 +3,7 @@ import { ConfigError, loadConfig, type Config } from './config.js'
 import { checkDatabase, createDocumentStore } from './db/document-store.js'
 import { createPool } from './db/pool.js'
 import { createLogger } from './logger.js'
+import { createRedisCommentEvents } from './comments.js'
 import { createRedisPermissionEvents } from './permissions.js'
 import { createSyncApp } from './server.js'
 
@@ -33,6 +34,11 @@ const app = createSyncApp({
   permissionEvents: createRedisPermissionEvents({
     url: config.redisUrl,
     channel: config.permissionChannel,
+    logger,
+  }),
+  commentEvents: createRedisCommentEvents({
+    url: config.redisUrl,
+    channel: config.commentChannel,
     logger,
   }),
 })

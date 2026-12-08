@@ -6,8 +6,10 @@ import { createPool, type Pool } from '../../src/db/pool.js'
 import type { Queryable } from '../../src/db/version-store.js'
 import { createLogger } from '../../src/logger.js'
 import { createSyncApp, type SyncApp } from '../../src/server.js'
+import { createMemoryCommentEvents } from './comment-events.js'
 import { createMemoryPermissionEvents } from './permission-events.js'
 import { issuer, TEST_ORIGIN } from './tickets.js'
+import type { CommentEvent } from '../../src/comments.js'
 import type { PermissionEvent } from '../../src/permissions.js'
 import type { JWTVerifyGetKey } from 'jose'
 
@@ -48,6 +50,8 @@ export interface TestApp {
   config: Config
   /** Announce a permission change, as Django would through Redis. */
   announce(event: PermissionEvent | 'all'): void
+  /** Announce that a document's comments changed, as Django would through Redis. */
+  announceComments(event: CommentEvent | 'all'): void
   /** Gracefully stop the server (flushing pending saves) and close the pool. */
   stop(): Promise<void>
 }
@@ -79,6 +83,7 @@ export async function startTestApp(
     logger,
   })
   const permissions = createMemoryPermissionEvents()
+  const comments = createMemoryCommentEvents()
   const app = createSyncApp({
     config,
     logger,
@@ -87,6 +92,7 @@ export async function startTestApp(
     checkDatabase: options.checkDatabase ?? (() => checkDatabase(pool)),
     ticketKeys: options.ticketKeys ?? issuer.keys,
     permissionEvents: permissions.events,
+    commentEvents: comments.events,
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.sweepIntervalMs ? { sweepIntervalMs: options.sweepIntervalMs } : {}),
   })
@@ -101,6 +107,7 @@ export async function startTestApp(
     store,
     config,
     announce: (event) => permissions.emit(event),
+    announceComments: (event) => comments.emit(event),
     // Idempotent: tests may stop an app explicitly and the cleanup hook stops it again.
     stop() {
       stopping ??= (async () => {

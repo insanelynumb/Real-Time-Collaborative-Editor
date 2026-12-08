@@ -5,6 +5,7 @@ import * as Y from 'yjs'
 
 import { ApiError } from '../api/client.ts'
 import { requestTicket } from '../api/endpoints.ts'
+import type { Role } from '../api/schemas.ts'
 import { SYNC_URL } from '../config.ts'
 import { openLocalCopy, type LocalCopyState } from '../offline/persistence.ts'
 
@@ -60,6 +61,12 @@ export interface CollabDocument {
    * it can change mid-session when the owner changes someone's role.
    */
   readOnly: boolean | null
+  /**
+   * The role the latest ticket carried (`null` until the first one). Read-only does not say whether
+   * someone may COMMENT, and a commenter demoted to viewer is read-only before and after, so the
+   * comments panel follows this instead.
+   */
+  role: Role | null
   /** Set when we could not get in, or were put out. */
   problem: AccessProblem | null
   /** Set if the server refused this client; the value is the server's raw reason. */
@@ -74,6 +81,7 @@ interface Live {
   synced: boolean
   hasUnsyncedChanges: boolean
   readOnly: boolean | null
+  role: Role | null
   problem: AccessProblem | null
   rejectedReason: string | null
 }
@@ -84,6 +92,7 @@ const INITIAL: Live = {
   synced: false,
   hasUnsyncedChanges: false,
   readOnly: null,
+  role: null,
   problem: null,
   rejectedReason: null,
 }
@@ -191,7 +200,7 @@ export function useCollabDocument(documentId: string, userId: string | null = nu
         try {
           const ticket = await requestTicket(documentId)
           lastProblem = null
-          update({ problem: null })
+          update({ problem: null, role: ticket.role })
           return ticket.ticket
         } catch (error) {
           lastProblem = classifyTicketError(error)

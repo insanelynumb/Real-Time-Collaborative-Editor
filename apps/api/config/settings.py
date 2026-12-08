@@ -40,6 +40,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "accounts",
     "documents",
+    "comments",
 ]
 
 MIDDLEWARE = [
@@ -102,6 +103,10 @@ CACHES = {
 # Django -> sync service: "someone's access to a document changed". Must match the sync
 # service's SYNC_PERMISSION_CHANNEL.
 PERMISSION_EVENTS_CHANNEL: str = env.str("PERMISSION_EVENTS_CHANNEL", default="collab:perm-changed")
+
+# Django -> sync service: "the comments on a document changed" (no content, only the document id).
+# Must match the sync service's SYNC_COMMENT_CHANNEL.
+COMMENT_EVENTS_CHANNEL: str = env.str("COMMENT_EVENTS_CHANNEL", default="collab:comments-changed")
 
 # --- Accounts and sessions ----------------------------------------------------
 

@@ -92,6 +92,8 @@ const schema = z
     SYNC_REDIS_URL: z.string().regex(/^rediss?:\/\//, 'must be a redis:// or rediss:// URL'),
     // Must match Django's PERMISSION_EVENTS_CHANNEL.
     SYNC_PERMISSION_CHANNEL: z.string().min(1).default('collab:perm-changed'),
+    // Must match Django's COMMENT_EVENTS_CHANNEL. Carries "the comments on this document changed".
+    SYNC_COMMENT_CHANNEL: z.string().min(1).default('collab:comments-changed'),
     // Backstop if Redis is down: every connection is closed after about this long, which forces a
     // fresh ticket (and so a fresh permission check). Bounds how stale a permission can be.
     SYNC_MAX_CONNECTION_AGE_SECONDS: z.coerce.number().int().min(10).max(86_400).default(900),
@@ -141,6 +143,7 @@ export interface Config {
   allowedOrigins: readonly string[]
   redisUrl: string
   permissionChannel: string
+  commentChannel: string
   maxConnectionAgeMs: number
   upgradeLimitPerMinute: number
   trustedProxyCount: number
@@ -201,6 +204,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedOrigins: data.SYNC_ALLOWED_ORIGINS,
     redisUrl: data.SYNC_REDIS_URL,
     permissionChannel: data.SYNC_PERMISSION_CHANNEL,
+    commentChannel: data.SYNC_COMMENT_CHANNEL,
     maxConnectionAgeMs: data.SYNC_MAX_CONNECTION_AGE_SECONDS * 1000,
     upgradeLimitPerMinute: data.SYNC_UPGRADE_RATE_LIMIT_PER_MINUTE,
     trustedProxyCount: data.SYNC_TRUSTED_PROXY_COUNT,

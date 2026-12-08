@@ -11,6 +11,14 @@ export function canWriteContent(role: Role): boolean {
   return role === 'editor' || role === 'owner'
 }
 
+/**
+ * Commenters, editors and owners may read and write comments. Viewers never see them: reading a
+ * document's discussion is a step above reading the document (ADR 0014).
+ */
+export function canUseComments(role: Role): boolean {
+  return role === 'commenter' || role === 'editor' || role === 'owner'
+}
+
 /** What a verified ticket tells us. Everything here was signed by Django, so it can be trusted. */
 export interface Ticket {
   userId: string

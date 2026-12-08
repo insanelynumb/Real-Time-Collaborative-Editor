@@ -1,6 +1,7 @@
 import { COLLAB_FIELD } from '@collab/editor-schema'
+import type { Editor } from '@tiptap/core'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { MemoryRouter, useLocation } from 'react-router'
@@ -1790,6 +1791,755 @@ describe('exporting', () => {
 
     expect(await within(bar).findByRole('alert')).toHaveTextContent('This document is nested too deeply to export.')
     expect(downloads).toEqual([])
+  })
+})
+
+describe('comments', () => {
+  const TEXT = 'Hello brave new world'
+  const pathOf = (input: RequestInfo | URL) => (typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url)
+  const scopeOf = (role: 'owner' | 'editor' | 'commenter' | 'viewer') => (role === 'owner' || role === 'editor' ? 'read-write' : 'readonly')
+  const editorInstance = () => (editor() as HTMLElement & { editor: Editor }).editor
+  const threadRequests = (method: string) => api.callsTo(method, /\/threads/)
+  const reloads = () => api.callsTo('GET', `/api/documents/${DOC}/threads`)
+
+  /** Put paragraphs into the shared document, as if the server had sent them. */
+  function putText(...texts: string[]) {
+    const ydoc = live().config.document
+    const paragraphs = texts.map((text) => {
+      const paragraph = new Y.XmlElement('paragraph')
+      paragraph.insert(0, [new Y.XmlText(text)])
+      return paragraph
+    })
+    act(() => ydoc.getXmlFragment(COLLAB_FIELD).insert(0, paragraphs))
+  }
+
+  /** Select `words` the way a person would. */
+  function select(words: string) {
+    const ed = editorInstance()
+    let range: { from: number; to: number } | null = null
+    ed.state.doc.descendants((node, pos) => {
+      const index = node.isText ? (node.text?.indexOf(words) ?? -1) : -1
+      if (range === null && index >= 0) range = { from: pos + index, to: pos + index + words.length }
+    })
+    if (range === null) throw new Error(`"${words}" is not in the document`)
+    act(() => {
+      ed.commands.setTextSelection(range as { from: number; to: number })
+    })
+  }
+
+  const highlighted = () => Array.from(document.querySelectorAll('.comment-highlight')).map((el) => el.textContent)
+  const draftWords = () => Array.from(document.querySelectorAll('.comment-draft')).map((el) => el.textContent)
+
+  /** Open a document as `role` with this text in it, and (for people who may) wait for the thread list. */
+  async function openWithText(role: 'owner' | 'editor' | 'commenter' | 'viewer', ...texts: string[]) {
+    const user = userEvent.setup()
+    const view = await openAs(role, scopeOf(role))
+    putText(...(texts.length === 0 ? [TEXT] : texts))
+    return { user, view }
+  }
+
+  async function openPanel(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByRole('button', { name: /^Comments/ }))
+    const panel = screen.getByRole('complementary', { name: 'Comments' })
+    await waitFor(() => expect(within(panel).queryByText('Loading comments…')).not.toBeInTheDocument())
+    return panel
+  }
+
+  describe('who gets them', () => {
+    it.each(['owner', 'editor', 'commenter'] as const)('are offered to a signed-in %s', async (role) => {
+      await openWithText(role)
+      expect(await screen.findByRole('button', { name: /^Comments/ })).toBeInTheDocument()
+      await waitFor(() => expect(reloads()).toHaveLength(1))
+    })
+
+    it('are not offered to a viewer, who asks the server for nothing', async () => {
+      await openWithText('viewer')
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      expect(screen.queryByRole('button', { name: /^Comments/ })).not.toBeInTheDocument()
+      expect(threadRequests('GET')).toEqual([])
+      expect(live().sent).toEqual([])
+    })
+
+    it('are not offered to someone with only a link and no account', async () => {
+      api.user = null
+      api.addDocument({ id: DOC, title: 'Plan', role: 'editor' })
+      renderApp(`/d/${DOC}`)
+      await waitFor(() => expect(fake.instances).toHaveLength(1))
+      emit(() => {
+        live().config.onStatus({ status: 'connected' })
+        live().config.onAuthenticated({ scope: 'read-write' })
+        live().config.onSynced({ state: true })
+      })
+      await screen.findByRole('textbox', { name: 'Document' })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      expect(screen.queryByRole('button', { name: /^Comments/ })).not.toBeInTheDocument()
+      expect(threadRequests('GET')).toEqual([])
+    })
+
+    it('stop being offered, with nothing left on screen or in memory, when the server demotes someone to viewer', async () => {
+      api.addThread(DOC, { quote: 'brave new', comments: [{ body: 'Is this right?' }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await within(panel).findByText('Is this right?')
+      await waitFor(() => expect(highlighted()).toEqual(['brave new']))
+
+      // The owner makes this person a viewer; their next connection carries the new role.
+      api.documents.set(DOC, { ...api.documents.get(DOC)!, role: 'viewer' })
+      await act(async () => {
+        await live().config.token()
+      })
+
+      await waitFor(() => expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument())
+      expect(screen.queryByRole('button', { name: /^Comments/ })).not.toBeInTheDocument()
+      expect(highlighted()).toEqual([])
+      expect(screen.queryByText('Is this right?')).not.toBeInTheDocument()
+    })
+
+    it('forget a half-written comment when access is lost, and do not spring back open if it returns', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      select('brave new')
+      await waitFor(() => expect(within(panel).getByRole('button', { name: 'Comment on selection' })).toBeEnabled())
+      await user.click(within(panel).getByRole('button', { name: 'Comment on selection' }))
+      await user.type(within(panel).getByRole('textbox', { name: 'Comment' }), 'Unsent thought')
+      expect(draftWords()).toEqual(['brave new'])
+
+      api.documents.set(DOC, { ...api.documents.get(DOC)!, role: 'viewer' })
+      await act(async () => {
+        await live().config.token()
+      })
+      await waitFor(() => expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument())
+      expect(draftWords()).toEqual([])
+
+      api.documents.set(DOC, { ...api.documents.get(DOC)!, role: 'commenter' })
+      await act(async () => {
+        await live().config.token()
+      })
+
+      const button = await screen.findByRole('button', { name: /^Comments/ })
+      expect(button).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument()
+      const reopened = await openPanel(user)
+      expect(within(reopened).queryByRole('textbox', { name: 'Comment' })).not.toBeInTheDocument()
+      expect(draftWords()).toEqual([])
+    })
+
+    it('forget what they had loaded when access is lost, so a later promotion starts from the server’s answer', async () => {
+      api.addThread(DOC, { quote: 'brave new', comments: [{ body: 'Confidential remark' }] })
+      const { user } = await openWithText('commenter')
+      const first = await openPanel(user)
+      await within(first).findByText('Confidential remark')
+      api.documents.set(DOC, { ...api.documents.get(DOC)!, role: 'viewer' })
+      await act(async () => {
+        await live().config.token()
+      })
+      await waitFor(() => expect(screen.queryByRole('button', { name: /^Comments/ })).not.toBeInTheDocument())
+
+      // Promoted again, but the server is slow to answer: nothing from before may stand in for its answer.
+      const original = globalThis.fetch
+      let release: () => void = () => undefined
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+        pathOf(input).endsWith('/threads') && (init?.method ?? 'GET') === 'GET'
+          ? new Promise<Response>((resolve) => {
+              release = () => resolve(original(input, init))
+            })
+          : original(input, init),
+      )
+      api.documents.set(DOC, { ...api.documents.get(DOC)!, role: 'commenter' })
+      await act(async () => {
+        await live().config.token()
+      })
+      await user.click(await screen.findByRole('button', { name: /^Comments/ }))
+      const panel = screen.getByRole('complementary', { name: 'Comments' })
+
+      expect(within(panel).getByText('Loading comments…')).toBeInTheDocument()
+      expect(within(panel).queryByText('Confidential remark')).not.toBeInTheDocument()
+      release()
+      expect(await within(panel).findByText('Confidential remark')).toBeInTheDocument()
+    })
+  })
+
+  describe('reading', () => {
+    it('shows the count of open threads on the button, and lists them in the panel', async () => {
+      api.addThread(DOC, { quote: 'brave new', comments: [{ author_name: 'Fran Friend', body: 'Is this right?' }] })
+      api.addThread(DOC, { quote: 'world', resolved: true, resolved_at: '2026-01-03T03:04:05Z', resolved_by_name: 'Olive Owner' })
+      const { user } = await openWithText('commenter')
+
+      expect(await screen.findByRole('button', { name: 'Comments (1)' })).toBeInTheDocument()
+      const panel = await openPanel(user)
+
+      const card = within(panel).getByRole('article', { name: 'Comment thread on “brave new”' })
+      expect(within(card).getByText('Fran Friend')).toBeInTheDocument()
+      expect(within(card).getByText('Is this right?')).toBeInTheDocument()
+      expect(within(panel).queryByRole('article', { name: /“world”/ })).not.toBeInTheDocument()
+    })
+
+    it('keeps resolved threads on their own tab, and says who resolved them', async () => {
+      api.addThread(DOC, { quote: 'world', resolved: true, resolved_at: '2026-01-03T03:04:05Z', resolved_by_name: 'Olive Owner' })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      expect(within(panel).getByText('No open comments. Select some words and add one.')).toBeInTheDocument()
+
+      await user.click(within(panel).getByRole('button', { name: 'Resolved (1)' }))
+
+      expect(within(panel).getByRole('article', { name: /“world”/ })).toHaveTextContent('Resolved by Olive Owner')
+    })
+
+    it('highlights the words of each open thread in the document, and not resolved ones', async () => {
+      api.addThread(DOC, { quote: 'brave new' })
+      api.addThread(DOC, { quote: 'world', resolved: true, resolved_at: '2026-01-03T03:04:05Z' })
+      await openWithText('commenter')
+
+      await waitFor(() => expect(highlighted()).toEqual(['brave new']))
+    })
+
+    it('shows comment text as text, never as markup', async () => {
+      api.addThread(DOC, { comments: [{ body: '<img src=x onerror="window.pwned=1"> <b>bold?</b>' }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      expect(within(panel).getByText('<img src=x onerror="window.pwned=1"> <b>bold?</b>')).toBeInTheDocument()
+      expect(panel.querySelector('img, b')).toBeNull()
+    })
+
+    it('marks a thread whose words are gone, and says what the comment still has', async () => {
+      api.addThread(DOC, { quote: 'words that were deleted' })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      expect(await within(panel).findByText(/deleted or changed too much to find/)).toBeInTheDocument()
+      expect(highlighted()).toEqual([])
+    })
+
+    it('marks a thread that was found again by its words as approximate', async () => {
+      api.addThread(DOC, { quote: 'brave new' })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      expect(await within(panel).findByText(/Found again by its words/)).toBeInTheDocument()
+    })
+
+    it('makes a card active when it is clicked, and its words stand out', async () => {
+      api.addThread(DOC, { quote: 'brave new' })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await waitFor(() => expect(highlighted()).toEqual(['brave new']))
+
+      await user.click(within(panel).getByRole('button', { name: '“brave new”' }))
+
+      expect(within(panel).getByRole('button', { name: '“brave new”' })).toHaveAttribute('aria-current', 'true')
+      expect(document.querySelector('.comment-highlight-active')?.textContent).toBe('brave new')
+    })
+
+    it('opens the panel and activates the card when a highlight in the text is clicked', async () => {
+      api.addThread(DOC, { quote: 'brave new', comments: [{ body: 'Is this right?' }] })
+      await openWithText('commenter')
+      await waitFor(() => expect(highlighted()).toEqual(['brave new']))
+      expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument()
+
+      fireEvent.click(document.querySelector('.comment-highlight') as HTMLElement)
+
+      const panel = await screen.findByRole('complementary', { name: 'Comments' })
+      expect(await within(panel).findByRole('button', { name: '“brave new”' })).toHaveAttribute('aria-current', 'true')
+    })
+
+    it('follows a click on a highlight to the tab its thread is on', async () => {
+      api.addThread(DOC, { quote: 'world', resolved: true, resolved_at: '2026-01-03T03:04:05Z' })
+      api.addThread(DOC, { quote: 'brave new' })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await user.click(within(panel).getByRole('button', { name: 'Resolved (1)' }))
+      await user.click(within(panel).getByRole('button', { name: '“world”' })) // resolved: now shown in the text too
+      await waitFor(() => expect(highlighted()).toContain('world'))
+
+      fireEvent.click(Array.from(document.querySelectorAll('.comment-highlight')).find((el) => el.textContent === 'brave new') as HTMLElement)
+
+      expect(await within(panel).findByRole('button', { name: '“brave new”' })).toBeInTheDocument()
+      expect(within(panel).getByRole('button', { name: 'Open (1)' })).toHaveAttribute('aria-pressed', 'true')
+    })
+  })
+
+  describe('starting a comment', () => {
+    const POST_THREAD = `POST /api/documents/${DOC}/threads`
+
+    /** Select `words`, press "Comment on selection", and write `text` in the box. */
+    async function draft(user: ReturnType<typeof userEvent.setup>, panel: HTMLElement, words: string, text: string) {
+      select(words)
+      const start = within(panel).getByRole('button', { name: 'Comment on selection' })
+      await waitFor(() => expect(start).toBeEnabled())
+      await user.click(start)
+      await user.type(within(panel).getByRole('textbox', { name: 'Comment' }), text)
+    }
+
+    it('needs some words selected, and says so', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      expect(within(panel).getByRole('button', { name: 'Comment on selection' })).toBeDisabled()
+      expect(within(panel).getByText('Select some words in the document to start a comment.')).toBeInTheDocument()
+
+      select('brave new')
+      await waitFor(() => expect(within(panel).getByRole('button', { name: 'Comment on selection' })).toBeEnabled())
+      expect(within(panel).getByText('Comment on the words you selected.')).toBeInTheDocument()
+    })
+
+    it('keeps the words marked while the comment is written, then makes it a thread and shows where it is', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await draft(user, panel, 'brave new', 'Should this say "bold"?')
+
+      expect(draftWords()).toEqual(['brave new'])
+      expect(within(panel).getByText('Commenting on “brave new”')).toBeInTheDocument()
+
+      await user.click(within(panel).getByRole('button', { name: 'Comment' }))
+
+      const card = await within(panel).findByRole('article', { name: 'Comment thread on “brave new”' })
+      expect(within(card).getByText('Should this say "bold"?')).toBeInTheDocument()
+      expect(within(card).getByText('Olive Owner')).toBeInTheDocument()
+      expect(draftWords()).toEqual([]) // no longer a draft: it is a thread now
+      await waitFor(() => expect(document.querySelector('.comment-highlight-active')?.textContent).toBe('brave new'))
+      expect(within(panel).getByRole('button', { name: 'Comment on selection' })).toBeInTheDocument()
+    })
+
+    it('sends the quote, the text and an anchor made of Yjs positions, with the CSRF token', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await draft(user, panel, 'brave new', 'A note')
+      await user.click(within(panel).getByRole('button', { name: 'Comment' }))
+
+      await waitFor(() => expect(api.callsTo('POST', `/api/documents/${DOC}/threads`)).toHaveLength(1))
+      const call = api.callsTo('POST', `/api/documents/${DOC}/threads`)[0]!
+      expect(call.csrfHeader).not.toBeNull()
+      expect(call.body).toMatchObject({ quote: 'brave new', body: 'A note' })
+      const { anchor } = call.body as { anchor: { start: { item: { client: number } }; end: { item: { client: number } } } }
+      expect(typeof anchor.start.item.client).toBe('number')
+      expect(typeof anchor.end.item.client).toBe('number')
+    })
+
+    it('drops the draft, and its marking, on Cancel', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', 'never mind')
+
+      await user.click(within(panel).getByRole('button', { name: 'Cancel' }))
+
+      expect(draftWords()).toEqual([])
+      expect(within(panel).queryByRole('textbox', { name: 'Comment' })).not.toBeInTheDocument()
+      expect(api.callsTo('POST', `/api/documents/${DOC}/threads`)).toEqual([])
+    })
+
+    it('will not send an empty comment', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', '   ')
+
+      expect(within(panel).getByRole('button', { name: 'Comment' })).toBeDisabled()
+    })
+
+    it('sends with Ctrl+Enter', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', 'quick')
+
+      await user.keyboard('{Control>}{Enter}{/Control}')
+
+      await waitFor(() => expect(api.callsTo('POST', `/api/documents/${DOC}/threads`)).toHaveLength(1))
+    })
+
+    it('keeps what was typed, and shows why, when the server refuses it', async () => {
+      api.once(POST_THREAD, apiError(422, 'validation_error', 'Check the comment.', { fields: { body: ['Write something before sending.'] } }))
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', 'x')
+
+      await user.click(within(panel).getByRole('button', { name: 'Comment' }))
+
+      expect(await within(panel).findByText('Write something before sending.')).toBeInTheDocument()
+      expect(within(panel).getByRole('textbox', { name: 'Comment' })).toHaveValue('x')
+      expect(draftWords()).toEqual(['brave new'])
+    })
+
+    it('shows the server’s message when the document has too many threads', async () => {
+      api.once(POST_THREAD, apiError(409, 'thread_limit', 'This document already has the most comment threads it can hold.'))
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', 'one too many')
+
+      await user.click(within(panel).getByRole('button', { name: 'Comment' }))
+
+      expect(await within(panel).findByText(/already has the most comment threads/)).toBeInTheDocument()
+    })
+
+    it('says how long to wait when the server is rate limiting', async () => {
+      api.once(POST_THREAD, { status: 429, body: { code: 'rate_limited', detail: 'Slow down.' }, headers: { 'Retry-After': '120' } })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', 'fast')
+
+      await user.click(within(panel).getByRole('button', { name: 'Comment' }))
+
+      expect(await within(panel).findByText(/Please wait about 2 minutes/)).toBeInTheDocument()
+    })
+
+    it('does not leave a finished draft behind if the panel is closed while it is being sent', async () => {
+      const original = globalThis.fetch
+      let release: () => void = () => undefined
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+        init?.method === 'POST' && pathOf(input).endsWith('/threads')
+          ? new Promise<Response>((resolve) => {
+              release = () => resolve(original(input, init))
+            })
+          : original(input, init),
+      )
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await draft(user, panel, 'brave new', 'on its way')
+      await user.click(within(panel).getByRole('button', { name: 'Comment' }))
+      await waitFor(() => expect(within(panel).getByRole('button', { name: 'Sending…' })).toBeDisabled())
+
+      await user.click(within(panel).getByRole('button', { name: 'Close' }))
+      release()
+
+      await waitFor(() => expect(draftWords()).toEqual([])) // finished, so not a draft any more
+      const reopened = await openPanel(user)
+      expect(within(reopened).queryByRole('textbox', { name: 'Comment' })).not.toBeInTheDocument()
+      expect(await within(reopened).findByRole('article', { name: 'Comment thread on “brave new”' })).toBeInTheDocument()
+    })
+
+    it('offers an "Add comment" button beside the words a person selects, which opens the panel with the draft', async () => {
+      const { user } = await openWithText('commenter') // read-only: the editor is not even focusable
+      const text = editorInstance().view.dom.querySelector('p')?.firstChild as Text
+      // A mouse selection sets the browser's selection; ProseMirror reads it from there.
+      act(() => {
+        window.getSelection()?.setBaseAndExtent(text, 6, text, 15)
+        document.dispatchEvent(new Event('selectionchange'))
+      })
+
+      await user.click(await screen.findByRole('button', { name: 'Add comment' }))
+
+      const panel = await screen.findByRole('complementary', { name: 'Comments' })
+      expect(within(panel).getByText('Commenting on “brave new”')).toBeInTheDocument()
+      expect(draftWords()).toEqual(['brave new'])
+      expect(screen.queryByRole('button', { name: 'Add comment' })).not.toBeInTheDocument()
+    })
+
+    it('takes the "Add comment" button away when the selection moves out of the document', async () => {
+      await openWithText('commenter')
+      const text = editorInstance().view.dom.querySelector('p')?.firstChild as Text
+      act(() => {
+        window.getSelection()?.setBaseAndExtent(text, 6, text, 15)
+        document.dispatchEvent(new Event('selectionchange'))
+      })
+      expect(await screen.findByRole('button', { name: 'Add comment' })).toBeInTheDocument()
+
+      act(() => {
+        window.getSelection()?.removeAllRanges()
+        document.dispatchEvent(new Event('selectionchange'))
+      })
+
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Add comment' })).not.toBeInTheDocument())
+    })
+
+    it('does not offer "Add comment" to someone who may not comment', async () => {
+      await openWithText('viewer')
+      const text = editorInstance().view.dom.querySelector('p')?.firstChild as Text
+      act(() => {
+        window.getSelection()?.setBaseAndExtent(text, 6, text, 15)
+        document.dispatchEvent(new Event('selectionchange'))
+      })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      expect(screen.queryByRole('button', { name: 'Add comment' })).not.toBeInTheDocument()
+    })
+  })
+
+  describe('answering and tidying', () => {
+    const THREAD = (id: string) => `/api/documents/${DOC}/threads/${id}`
+
+    it('replies', async () => {
+      const thread = api.addThread(DOC, { quote: 'brave new', comments: [{ body: 'Is this right?' }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await user.click(within(panel).getByRole('button', { name: 'Reply' }))
+      await user.type(within(panel).getByRole('textbox', { name: 'Reply' }), 'Yes, it is.')
+      await user.click(within(panel).getByRole('button', { name: 'Reply' }))
+
+      expect(await within(panel).findByText('Yes, it is.')).toBeInTheDocument()
+      expect(api.callsTo('POST', `${THREAD(thread.id)}/comments`)[0]?.body).toEqual({ body: 'Yes, it is.' })
+      expect(within(panel).queryByRole('textbox', { name: 'Reply' })).not.toBeInTheDocument()
+    })
+
+    it('resolves a thread, which moves it to the Resolved tab and takes its highlight away, and reopens it', async () => {
+      const thread = api.addThread(DOC, { quote: 'brave new' })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await waitFor(() => expect(highlighted()).toEqual(['brave new']))
+
+      await user.click(within(panel).getByRole('button', { name: 'Resolve' }))
+
+      await waitFor(() => expect(within(panel).getByRole('button', { name: 'Resolved (1)' })).toBeInTheDocument())
+      expect(api.callsTo('PATCH', THREAD(thread.id))[0]?.body).toEqual({ resolved: true })
+      expect(within(panel).getByText('No open comments. Select some words and add one.')).toBeInTheDocument()
+      await waitFor(() => expect(highlighted()).toEqual([]))
+
+      await user.click(within(panel).getByRole('button', { name: 'Resolved (1)' }))
+      await user.click(within(panel).getByRole('button', { name: 'Reopen' }))
+
+      expect(api.callsTo('PATCH', THREAD(thread.id))[1]?.body).toEqual({ resolved: false })
+      await waitFor(() => expect(within(panel).getByRole('button', { name: 'Open (1)' })).toBeInTheDocument())
+    })
+
+    it('edits only your own comments', async () => {
+      const thread = api.addThread(DOC, {
+        quote: 'brave new',
+        comments: [{ body: 'Theirs', mine: false }, { body: 'Mine', mine: true, author_name: 'Olive Owner' }],
+      })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      expect(within(panel).getAllByRole('button', { name: 'Edit' })).toHaveLength(1)
+
+      await user.click(within(panel).getByRole('button', { name: 'Edit' }))
+      const box = within(panel).getByRole('textbox', { name: 'Edit comment' })
+      expect(box).toHaveValue('Mine')
+      await user.clear(box)
+      await user.type(box, 'Mine, improved')
+      await user.click(within(panel).getByRole('button', { name: 'Save' }))
+
+      expect(await within(panel).findByText('Mine, improved')).toBeInTheDocument()
+      expect(within(panel).getByText(/· edited/)).toBeInTheDocument()
+      const sent = api.calls.find((call) => call.method === 'PATCH' && call.path.includes('/comments/'))
+      expect(sent?.path).toContain(THREAD(thread.id))
+      expect(sent?.body).toEqual({ body: 'Mine, improved' })
+    })
+
+    it('puts a comment back as it was when editing is cancelled', async () => {
+      api.addThread(DOC, { comments: [{ body: 'Mine', mine: true }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await user.click(within(panel).getByRole('button', { name: 'Edit' }))
+      await user.type(within(panel).getByRole('textbox', { name: 'Edit comment' }), ' and more')
+      await user.click(within(panel).getByRole('button', { name: 'Cancel' }))
+
+      expect(within(panel).getByText('Mine')).toBeInTheDocument()
+      expect(api.calls.filter((call) => call.method === 'PATCH')).toEqual([])
+    })
+
+    it('deletes a reply of your own after a confirmation, and not before', async () => {
+      const thread = api.addThread(DOC, {
+        quote: 'brave new',
+        comments: [{ body: 'First', mine: false }, { body: 'My reply', mine: true }],
+      })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      expect(within(panel).getAllByRole('button', { name: 'Delete' })).toHaveLength(1) // not the other person's comment
+
+      await user.click(within(panel).getByRole('button', { name: 'Delete' }))
+      expect(api.calls.filter((call) => call.method === 'DELETE')).toEqual([])
+      await user.click(within(panel).getByRole('button', { name: 'Delete for good' }))
+
+      await waitFor(() => expect(within(panel).queryByText('My reply')).not.toBeInTheDocument())
+      expect(api.callsTo('DELETE', /\/comments\//)).toHaveLength(1)
+      expect(api.callsTo('DELETE', /\/comments\//)[0]?.path).toContain(THREAD(thread.id))
+      expect(within(panel).getByText('First')).toBeInTheDocument()
+    })
+
+    it('can keep a comment after all, when asked to confirm', async () => {
+      api.addThread(DOC, { comments: [{ body: 'First', mine: false }, { body: 'My reply', mine: true }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await user.click(within(panel).getByRole('button', { name: 'Delete' }))
+      await user.click(within(panel).getByRole('button', { name: 'Keep' }))
+
+      expect(within(panel).getByText('My reply')).toBeInTheDocument()
+      expect(within(panel).getByRole('button', { name: 'Delete' })).toBeInTheDocument()
+      expect(api.calls.filter((call) => call.method === 'DELETE')).toEqual([])
+    })
+
+    it('offers the owner a delete on everyone’s replies', async () => {
+      api.addThread(DOC, { comments: [{ body: 'First', mine: false }, { body: 'Second', mine: false }] })
+      const { user } = await openWithText('owner')
+      const panel = await openPanel(user)
+
+      expect(within(panel).getAllByRole('button', { name: 'Delete' })).toHaveLength(2)
+    })
+
+    it('has no separate delete on a thread’s only comment: the thread is what is deleted', async () => {
+      api.addThread(DOC, { mine: true, comments: [{ body: 'Only', mine: true }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      expect(within(panel).queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
+      expect(within(panel).getByRole('button', { name: 'Delete thread' })).toBeInTheDocument()
+    })
+
+    it('deletes a whole thread you started, after a confirmation', async () => {
+      const thread = api.addThread(DOC, { mine: true, quote: 'brave new', comments: [{ body: 'Only', mine: true }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await user.click(within(panel).getByRole('button', { name: 'Delete thread' }))
+      await user.click(within(panel).getByRole('button', { name: 'Delete for good' }))
+
+      await waitFor(() => expect(within(panel).queryByRole('article')).not.toBeInTheDocument())
+      expect(api.callsTo('DELETE', THREAD(thread.id))).toHaveLength(1)
+      await waitFor(() => expect(highlighted()).toEqual([]))
+    })
+
+    it('offers deleting a thread to its starter and to the owner, but not to someone else', async () => {
+      api.addThread(DOC, { mine: false, quote: 'brave new', comments: [{ body: 'Theirs', mine: false }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      expect(within(panel).queryByRole('button', { name: 'Delete thread' })).not.toBeInTheDocument()
+    })
+
+    it('offers the owner a delete on any thread', async () => {
+      api.addThread(DOC, { mine: false, comments: [{ body: 'Theirs', mine: false }] })
+      const { user } = await openWithText('owner')
+      const panel = await openPanel(user)
+      expect(within(panel).getByRole('button', { name: 'Delete thread' })).toBeInTheDocument()
+    })
+
+    it('shows why an action failed, and leaves the thread alone', async () => {
+      const thread = api.addThread(DOC, { quote: 'brave new' })
+      api.once(`PATCH ${THREAD(thread.id)}`, apiError(404, 'not_found', 'That thread no longer exists.'))
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await user.click(within(panel).getByRole('button', { name: 'Resolve' }))
+
+      expect(await within(panel).findByText('That thread no longer exists.')).toBeInTheDocument()
+      expect(within(panel).getByRole('article', { name: /“brave new”/ })).toBeInTheDocument()
+    })
+
+    it('keeps a reply’s text when sending fails, so it can be tried again', async () => {
+      const thread = api.addThread(DOC, { quote: 'brave new' })
+      api.failOnce(`POST ${THREAD(thread.id)}/comments`)
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+
+      await user.click(within(panel).getByRole('button', { name: 'Reply' }))
+      await user.type(within(panel).getByRole('textbox', { name: 'Reply' }), 'Careful words')
+      await user.click(within(panel).getByRole('button', { name: 'Reply' }))
+
+      expect(await within(panel).findByText(/Cannot reach the server/)).toBeInTheDocument()
+      expect(within(panel).getByRole('textbox', { name: 'Reply' })).toHaveValue('Careful words')
+
+      await user.click(within(panel).getByRole('button', { name: 'Reply' }))
+      expect(await within(panel).findByText('Careful words')).toBeInTheDocument()
+    })
+  })
+
+  describe('staying current', () => {
+    it('asks for the list again when the server says something changed, once for a burst', async () => {
+      const { user } = await openWithText('commenter')
+      await openPanel(user)
+      expect(reloads()).toHaveLength(1)
+
+      api.addThread(DOC, { comments: [{ body: 'Posted by someone else' }] })
+      serverSays({ type: 'comments.changed' })
+      serverSays({ type: 'comments.changed' })
+      serverSays({ type: 'comments.changed' })
+
+      expect(await screen.findByText('Posted by someone else')).toBeInTheDocument()
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      expect(reloads()).toHaveLength(2)
+    })
+
+    it('ignores messages that are not that notice', async () => {
+      const { user } = await openWithText('commenter')
+      await openPanel(user)
+
+      serverSays({ type: 'versions.changed' })
+      serverSays({ type: 'comments.changed.extra' })
+      serverSays('comments.changed')
+      emit(() => live().emit('stateless', { payload: 'not json at all' }))
+      await new Promise((resolve) => setTimeout(resolve, 400))
+
+      expect(reloads()).toHaveLength(1)
+    })
+
+    it('asks again when the connection comes back, since notices sent meanwhile were missed', async () => {
+      const { user } = await openWithText('commenter')
+      await openPanel(user)
+      emit(() => live().config.onStatus({ status: 'disconnected' }))
+
+      emit(() => live().config.onStatus({ status: 'connected' }))
+
+      await waitFor(() => expect(reloads()).toHaveLength(2))
+    })
+
+    it('says writing needs a connection while offline, keeps what had loaded, and allows it again afterwards', async () => {
+      api.addThread(DOC, { quote: 'brave new', comments: [{ body: 'Still here' }] })
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      select('brave new')
+
+      emit(() => live().config.onStatus({ status: 'disconnected' }))
+
+      expect(await within(panel).findByText(/Comments need a connection/)).toBeInTheDocument()
+      expect(within(panel).getByText('Still here')).toBeInTheDocument()
+      expect(within(panel).getByRole('button', { name: 'Reply' })).toBeDisabled()
+      expect(within(panel).getByRole('button', { name: 'Resolve' })).toBeDisabled()
+      expect(within(panel).getByRole('button', { name: 'Comment on selection' })).toBeDisabled()
+
+      emit(() => live().config.onStatus({ status: 'connected' }))
+
+      await waitFor(() => expect(within(panel).getByRole('button', { name: 'Reply' })).toBeEnabled())
+    })
+
+    it('shows what went wrong loading the list, and loads it on request', async () => {
+      api.addThread(DOC, { quote: 'brave new', comments: [{ body: 'Loaded at last' }] })
+      api.once(`GET /api/documents/${DOC}/threads`, apiError(500, 'server_error', 'The server had a problem.'))
+      const { user } = await openWithText('commenter')
+      await user.click(await screen.findByRole('button', { name: /^Comments/ }))
+      const panel = screen.getByRole('complementary', { name: 'Comments' })
+
+      expect(await within(panel).findByText(/The server had a problem/)).toBeInTheDocument()
+      expect(within(panel).queryByText('Loading comments…')).not.toBeInTheDocument()
+
+      await user.click(within(panel).getByRole('button', { name: 'Try again' }))
+
+      expect(await within(panel).findByText('Loaded at last')).toBeInTheDocument()
+      expect(within(panel).queryByText(/The server had a problem/)).not.toBeInTheDocument()
+    })
+  })
+
+  describe('sharing the side column with history', () => {
+    it('shows one panel at a time', async () => {
+      const { user } = await openWithText('editor')
+      await user.click(await screen.findByRole('button', { name: 'History' }))
+      expect(await screen.findByRole('complementary', { name: 'Version history' })).toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: /^Comments/ }))
+
+      expect(screen.getByRole('complementary', { name: 'Comments' })).toBeInTheDocument()
+      expect(screen.queryByRole('complementary', { name: 'Version history' })).not.toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: 'History' }))
+
+      expect(screen.getByRole('complementary', { name: 'Version history' })).toBeInTheDocument()
+      expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument()
+    })
+
+    it('closes with the Comments button, and with Close', async () => {
+      const { user } = await openWithText('commenter')
+      const panel = await openPanel(user)
+      await user.click(screen.getByRole('button', { name: /^Comments/ }))
+      expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument()
+
+      const reopened = await openPanel(user)
+      await user.click(within(reopened).getByRole('button', { name: 'Close' }))
+
+      expect(screen.queryByRole('complementary', { name: 'Comments' })).not.toBeInTheDocument()
+      expect(panel).not.toBeInTheDocument()
+    })
   })
 })
 

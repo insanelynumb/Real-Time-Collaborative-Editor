@@ -15,6 +15,10 @@ import { PresenceBar } from '../collab/PresenceBar.tsx'
 import { usePresence } from '../collab/presence.ts'
 import { StatusBar } from '../collab/StatusBar.tsx'
 import { useCollabDocument, type AccessProblem } from '../collab/useCollabDocument.ts'
+import { canUseComments } from '../comments/access.ts'
+import { CommentsPanel } from '../comments/CommentsPanel.tsx'
+import { SelectionBubble } from '../comments/SelectionBubble.tsx'
+import { useComments } from '../comments/useComments.ts'
 import { ExportMenu } from '../export/ExportMenu.tsx'
 import { formatWhen } from '../history/format.ts'
 import { HistoryPanel } from '../history/HistoryPanel.tsx'
@@ -117,24 +121,28 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
   // can change a role while the document is open, and the connection comes back with the new one.
   const readOnly = collab.readOnly ?? !canEditContent(document.role)
 
-  // --- Version history and export -------------------------------------------------------------
-  // The editor is only ever read at the moment a format is chosen, so a ref is enough: nothing has to
-  // re-render when it changes.
+  // --- Version history, comments and export ---------------------------------------------------
+  // The export reads the editor only at the moment a format is chosen, so a ref is enough for that.
+  // The comments need to RE-RENDER when the editor appears or is replaced (a new connection builds a
+  // new one), so the same callback also keeps it in state.
   const liveEditor = useRef<Editor | null>(null)
+  const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
   const setLiveEditor = useCallback((editor: Editor | null) => {
     liveEditor.current = editor
+    setEditorInstance(editor)
   }, [])
   const getLiveContent = useCallback(() => liveEditor.current?.getJSON() ?? null, [])
 
   const connected = collab.status === 'connected' && collab.synced
   const historyClient = useHistoryClient(collab.provider, connected)
   const restored = useRestoreNotice(historyClient)
-  const [historyOpen, setHistoryOpen] = useState(false)
+  // One side panel at a time: history or comments.
+  const [sidePanel, setSidePanel] = useState<'history' | 'comments' | null>(null)
   const [previewing, setPreviewing] = useState<Version | null>(null)
   // History is for people who can edit. If the server changes this person's access to read-only while
   // the panel is open, it simply stops showing: nothing needs to be "closed" by an effect.
   const canUseHistory = !readOnly && collab.ready && collab.provider !== null
-  const panelOpen = historyOpen && canUseHistory
+  const panelOpen = sidePanel === 'history' && canUseHistory
   const preview = canUseHistory ? previewing : null
   const history = useVersionHistory(document.id, historyClient, connected, panelOpen)
 
@@ -155,6 +163,29 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
   // instead: see ConnectionProblemBanner.)
   const lostAccess = collab.problem === 'no-access' || (collab.problem === 'login-required' && readOnly)
   const showStatus = !lostAccess && !(collab.rejectedReason !== null && collab.problem === null)
+
+  // Comments: for signed-in people who may comment. The role the latest TICKET carried wins over the one the
+  // page was first shown, because a commenter demoted to viewer is read-only before and after, and only the
+  // role says the discussion must disappear.
+  const role = collab.role ?? document.role
+  const mayComment = canUseComments(role, userId !== null)
+  // Access to the discussion was taken away: close its panel, so it does not spring back open if access returns.
+  // (This asks about the PERSON's access only, not whether the editor is ready, so a reconnect does not close it.)
+  if (sidePanel === 'comments' && !mayComment) setSidePanel(null)
+  const commentsAvailable = mayComment && !lostAccess && collab.ready && collab.provider !== null
+  const commentsOpen = sidePanel === 'comments' && commentsAvailable
+  const showComments = useCallback(() => {
+    setSidePanel('comments')
+    setPreviewing(null)
+  }, [])
+  const comments = useComments({
+    documentId: document.id,
+    editor: editorInstance,
+    provider: collab.provider,
+    connected,
+    enabled: commentsAvailable,
+    onReveal: showComments,
+  })
 
   let body: ReactNode
   if (lostAccess && collab.problem !== null) {
@@ -188,7 +219,7 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
             savedOnDevice={collab.localCopy === 'active'}
           />
         )}
-        <div className={panelOpen ? 'workspace workspace-with-panel' : 'workspace'}>
+        <div className={panelOpen || commentsOpen ? 'workspace workspace-with-panel' : 'workspace'}>
           <div className="workspace-main">
             {restored.notice !== null && <RestoredBanner notice={restored.notice} onDismiss={restored.dismiss} />}
             {/* Hidden, not unmounted, while a past version is shown: nothing is torn down, and the
@@ -200,7 +231,16 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
                 userName={me.data?.display_name ?? 'Anonymous'}
                 readOnly={readOnly}
                 onEditor={setLiveEditor}
-              />
+                commentCallbacks={comments.editorCallbacks}
+              >
+                <SelectionBubble
+                  editor={editorInstance}
+                  enabled={commentsAvailable && comments.draft === null && preview === null}
+                  onComment={() => {
+                    if (comments.startDraft()) showComments()
+                  }}
+                />
+              </CollabEditor>
             </div>
             {preview !== null && historyClient !== null && (
               <VersionPreview
@@ -228,7 +268,28 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
               openVersionId={preview?.id ?? null}
               onOpenVersion={setPreviewing}
               onDeleted={(id) => setPreviewing((current) => (current?.id === id ? null : current))}
-              onClose={() => setHistoryOpen(false)}
+              onClose={() => setSidePanel(null)}
+            />
+          )}
+          {commentsOpen && (
+            <CommentsPanel
+              documentId={document.id}
+              threads={comments.threads}
+              error={comments.error}
+              onRetry={comments.reload}
+              connected={connected}
+              statuses={comments.statuses}
+              located={comments.ready}
+              activeId={comments.activeId}
+              isOwner={role === 'owner'}
+              draft={comments.draft}
+              hasSelection={comments.hasSelection}
+              notice={comments.notice}
+              onStartDraft={() => void comments.startDraft()}
+              onCancelDraft={comments.cancelDraft}
+              onCreated={comments.finishDraft}
+              onFocusThread={comments.focusThread}
+              onClose={() => setSidePanel(null)}
             />
           )}
         </div>
@@ -248,9 +309,22 @@ function OpenDocument({ document }: { document: OpenedDocument }) {
             type="button"
             className="button"
             aria-expanded={panelOpen}
-            onClick={() => setHistoryOpen((open) => !open)}
+            onClick={() => setSidePanel((current) => (current === 'history' ? null : 'history'))}
           >
             History
+          </button>
+        )}
+        {commentsAvailable && (
+          <button
+            type="button"
+            className="button"
+            aria-expanded={commentsOpen}
+            onClick={() => {
+              if (commentsOpen) setSidePanel(null)
+              else showComments()
+            }}
+          >
+            Comments{comments.openCount > 0 ? ` (${comments.openCount})` : ''}
           </button>
         )}
         <CopyLinkButton />

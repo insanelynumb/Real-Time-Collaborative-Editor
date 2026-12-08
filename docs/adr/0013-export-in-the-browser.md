@@ -67,7 +67,7 @@ Anyone who can open the document, **viewers included**. A person who can read it
 
 - **Markdown loses fidelity in renderers that sanitise HTML**: many do, and then underline, colour and alignment fall back to plain text. The words are always kept. Not verified against any specific renderer (the tests parse the output with `markdown-it` with HTML enabled, and also check it contains no unsafe markup).
 - **PDF quality is the browser's**: page breaks, headers and footers are in its print dialog.
-- Not exported: comments (Phase 3C), images and tables (the editor has neither yet), the document's history.
+- Not exported: comments (they are discussion about the document, not part of it: [ADR 0014](0014-comments.md)), images and tables (the editor has neither yet), the document's history.
 - Export is synchronous on the main thread. Ordinary documents are instant; very large documents were not measured.
 - `markdown-it` and its types are **dev-only dependencies**, used by tests to read our Markdown back as a reader would. They do not ship.
 - Exported HTML is only as safe as the allowlists. The tests apply 20 attack strings (script tags, attribute breakouts, `javascript:` and `data:` links, CSS injection, entity tricks, bidirectional overrides) to **every position a value can occupy**, in the HTML and Markdown exports (plain text is never interpreted by a reader, so it has no markup to attack). Mutation checks confirm the tests bite: removing the HTML text escaping fails 6 tests, widening the link protocol allowlist fails 17, and weakening the Markdown escaping fails 25.
