@@ -10,7 +10,7 @@ dependencies = [
     # Silicon dev setup, while 44-46 work. That would take the whole API (ticket signing) down at
     # import time. Before raising this bound, check `make up` and `import jwt` in the api container.
     "cryptography>=46,<47",
-    "django>=5.2,<5.3",
+    "django>=5.2,<6.2",
     "django-environ>=0.14",
     "django-ninja>=1.4",
     "gunicorn>=27.0.1",
