@@ -3,7 +3,7 @@
 #   docker build -f apps/sync/Dockerfile .
 
 # ---- base: Node LTS + pnpm (version pinned by package.json "packageManager") ---
-FROM node:24-slim AS base
+FROM node:26-slim AS base
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 WORKDIR /repo
@@ -28,7 +28,7 @@ RUN pnpm --filter @collab/editor-schema run build && pnpm --filter @collab/sync 
 RUN pnpm --filter @collab/sync deploy --prod /out
 
 # ---- runtime ---------------------------------------------------------------
-FROM node:24-slim AS runtime
+FROM node:26-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build --chown=node:node /out ./
