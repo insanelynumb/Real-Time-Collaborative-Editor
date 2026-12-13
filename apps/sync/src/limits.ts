@@ -53,8 +53,9 @@ export class RateLimiter {
 }
 
 /**
- * Token bucket: holds up to `capacity` tokens, refills `refillPerSecond`, and every message costs
- * one. Lets a connection send a short burst (a paste, the initial sync) but not sustain a flood.
+ * Token bucket: holds up to `capacity` tokens and refills `refillPerSecond`. Lets a connection send a
+ * short burst (a paste, the initial sync) but not sustain a flood. A message costs one token by
+ * default; to limit BYTES instead, take `cost` = the message size.
  */
 export class TokenBucket {
   private tokens: number
@@ -69,13 +70,13 @@ export class TokenBucket {
     this.last = now()
   }
 
-  /** Take one token. Returns false when the bucket is empty. */
-  take(): boolean {
+  /** Take `cost` tokens. Returns false (and takes nothing) when there are not enough. */
+  take(cost = 1): boolean {
     const now = this.now()
     this.tokens = Math.min(this.capacity, this.tokens + ((now - this.last) / 1000) * this.refillPerSecond)
     this.last = now
-    if (this.tokens < 1) return false
-    this.tokens -= 1
+    if (this.tokens < cost) return false
+    this.tokens -= cost
     return true
   }
 }

@@ -12,8 +12,8 @@ export interface ConnectionContext {
   ticketId: string
   /** Epoch ms after which this connection is closed so it must re-authenticate. */
   deadlineAt: number
-  /** Per-connection message-rate state. */
-  flood: { bucket: TokenBucket; tripped: boolean }
+  /** Per-connection message-rate and byte-rate state. */
+  flood: { bucket: TokenBucket; bytes: TokenBucket; tripped: boolean }
   /**
    * How this person appears to others (see presence.ts). `name` and `id` come from the signed
    * ticket; `color` is chosen when the connection first publishes presence, because it depends on

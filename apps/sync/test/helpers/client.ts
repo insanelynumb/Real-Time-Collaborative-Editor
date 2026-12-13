@@ -66,6 +66,8 @@ export interface ConnectOptions {
   onStateless?: (payload: string) => void
   /** Batch outgoing messages into windows of this many ms (what the web app does). Default: send each one at once. */
   flushDelay?: number
+  /** The URL path to connect with. The word `'doc'` means `/<document id>`, as the router expects; anything else is used as is. Default: none. */
+  path?: string
 }
 
 /** A real Hocuspocus provider talking to a real server over a real WebSocket. */
@@ -82,6 +84,7 @@ export function connectClient(
     origin = TEST_ORIGIN,
     onStateless,
     flushDelay,
+    path,
   }: ConnectOptions = {},
 ): TestClient {
   let onSynced!: () => void
@@ -103,7 +106,7 @@ export function connectClient(
   synced.catch(() => undefined) // a test that never awaits it must not cause an unhandled rejection
   const rejected = new Promise<string>((resolve) => (onRejected = resolve))
   const authenticated = new Promise<string>((resolve) => (onAuthenticated = resolve))
-  const url = `ws://127.0.0.1:${port}`
+  const url = `ws://127.0.0.1:${port}${path === undefined ? '' : path === 'doc' ? `/${documentName}` : path}`
   const WebSocketPolyfill = socketSending(origin)
 
   const handlers = {

@@ -6,7 +6,7 @@ import * as Y from 'yjs'
 import { ApiError } from '../api/client.ts'
 import { requestTicket } from '../api/endpoints.ts'
 import type { Role } from '../api/schemas.ts'
-import { SYNC_URL } from '../config.ts'
+import { syncUrlFor } from '../config.ts'
 import { openLocalCopy, type LocalCopyState } from '../offline/persistence.ts'
 
 export type ConnectionStatus = `${WebSocketStatus}`
@@ -187,7 +187,7 @@ export function useCollabDocument(documentId: string, userId: string | null = nu
     }
 
     const provider = new HocuspocusProvider({
-      url: SYNC_URL,
+      url: syncUrlFor(documentId),
       name: documentId,
       document: ydoc,
       // Batch outgoing messages into 100 ms windows. A cursor move and a keystroke are each a

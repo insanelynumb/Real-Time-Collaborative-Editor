@@ -6,6 +6,9 @@
 # --- Local-only data (legacy SQLite DB kept for the Phase 1 data migration) --
 .local/
 
+# --- Database dumps made by `make backup` (they contain every account and document) ---
+backups/
+
 # --- Python ------------------------------------------------------------------
 __pycache__/
 *.py[cod]

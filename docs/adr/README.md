@@ -23,6 +23,8 @@ Rules of the road:
 | [0012](0012-version-history.md) | Version history: automatic and named versions, restored as a forward edit | Accepted |
 | [0013](0013-export-in-the-browser.md) | Export: our own serializers in the browser, and PDF through the print dialog | Accepted |
 | [0014](0014-comments.md) | Comments: threads kept in Django, anchored to words by Yjs positions, announced by a content-free notice | Accepted |
+| [0015](0015-routing-and-fanout.md) | More than one sync node: the router sends a document to one node by hashing its id; Redis fan-out is the safety net | Accepted |
+| [0016](0016-storage-format-and-load-shedding.md) | Stored state in a denser format, compacted by a verified job; load shedding; restores that are drilled | Accepted |
 
 ## Template
 

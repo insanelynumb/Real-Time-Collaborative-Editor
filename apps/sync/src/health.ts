@@ -9,6 +9,11 @@ export interface HealthDeps {
   state: HealthState
   /** Rejects if the database is unreachable or the schema is missing. */
   checkDatabase: () => Promise<void>
+  /**
+   * What this node reports about itself on /statusz. `documentId` (from `?doc=`) asks whether that one
+   * document is open here, which is how an operator or a test finds out where the router sent it.
+   */
+  status: (documentId: string | undefined) => unknown
 }
 
 function send(
@@ -32,15 +37,20 @@ function send(
  *              outage never makes an orchestrator restart a healthy process.
  *  - /readyz   readiness: able to serve. Fails while draining or if the database is
  *              unreachable / not migrated.
+ *  - /statusz  what this node is doing right now (counts, and with `?doc=<id>` whether that document
+ *              is open here). It is for operators and tests and lists no document ids and no people.
+ *              Like the other two it must not be reachable from the internet: the router forwards
+ *              only WebSocket paths, never these.
  */
 export async function handleHttp(
   req: IncomingMessage,
   res: ServerResponse,
   deps: HealthDeps,
 ): Promise<void> {
-  const path = (req.url ?? '/').split('?')[0]
+  const url = new URL(req.url ?? '/', 'http://placeholder.invalid')
+  const path = url.pathname
 
-  if (path !== '/healthz' && path !== '/readyz') {
+  if (path !== '/healthz' && path !== '/readyz' && path !== '/statusz') {
     send(res, 404, { error: 'not found' })
     return
   }
@@ -52,6 +62,11 @@ export async function handleHttp(
 
   if (path === '/healthz') {
     send(res, 200, { status: 'ok' })
+    return
+  }
+
+  if (path === '/statusz') {
+    send(res, 200, deps.status(url.searchParams.get('doc') ?? undefined))
     return
   }
 

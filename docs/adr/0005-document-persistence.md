@@ -46,7 +46,7 @@ document_state (document_id uuid PRIMARY KEY, state bytea NOT NULL,
 ## Consequences
 
 - Persistence, restart durability, flush-on-shutdown and survival of a database outage are covered by tests against a real Postgres.
-- The state only ever grows: `mergeUpdates` does not garbage-collect, and nothing compacts it yet. A compaction job is a Phase 4 task. Every save rewrites the whole row, which the debounce keeps affordable for ordinary documents.
+- The state only ever grows: `mergeUpdates` does not garbage-collect, and nothing compacts it yet. A compaction job is a Phase 4 task. Every save rewrites the whole row, which the debounce keeps affordable for ordinary documents. *(Update, Phase 4: measured, this overstated it. The stored row is already about the size of the live document, because the incoming state is merged first; the real saving is a denser encoding, and most bytes are in saved versions. See [ADR 0016](0016-storage-format-and-load-shedding.md).)*
 - A separate, least-privilege database role for the sync service is not in place yet (local development uses one superuser). It was not done in Phase 2; it is tracked for Phases 4 and 5.
 - Two migration systems exist (`django_migrations` and `sync_schema_migrations`). Production must run both as release steps before starting the new version.
 - The one-time legacy import never touches a document that already exists, because a merge-safe save onto an existing document would *union* the old content in and duplicate text.

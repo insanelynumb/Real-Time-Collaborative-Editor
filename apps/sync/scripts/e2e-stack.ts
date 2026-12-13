@@ -11,7 +11,9 @@
  * It creates throwaway accounts and documents. Registration is rate limited per address (10 an
  * hour); `make reset-limits` clears the counters on a development machine.
  */
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { promisify } from 'node:util'
 
 import { COLLAB_FIELD, createEditorExtensions } from '@collab/editor-schema'
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider'
@@ -130,7 +132,7 @@ interface Client {
 function open(
   documentId: string,
   token: () => Promise<string>,
-  { origin = ORIGIN }: { origin?: string | null } = {},
+  { origin = ORIGIN, path = documentId }: { origin?: string | null; /** The URL path to connect on. Default: the document id, as the app does. */ path?: string } = {},
 ): Client {
   const ydoc = new Y.Doc()
   let scope: string | undefined
@@ -140,7 +142,8 @@ function open(
   let tickets = 0
   const messages: string[] = []
   const socket = new HocuspocusProviderWebsocket({
-    url: SYNC,
+    // The document id is the URL path: the router uses it to send everyone editing a document to one node.
+    url: `${SYNC}/${path}`,
     delay: 50,
     minDelay: 20,
     maxDelay: 500,
@@ -192,10 +195,10 @@ const ticketFrom = (session: Session, documentId: string) => async () => {
   return String(at(reply.json, 'ticket'))
 }
 
-/** Try a raw WebSocket handshake and report the HTTP status the server answered with. */
+/** Try a raw WebSocket handshake (for some document) and report the HTTP status the server answered with. */
 function handshake(origin: string | null): Promise<number> {
   return new Promise((resolve) => {
-    const socket = new NodeWebSocket(SYNC, origin === null ? {} : { headers: { Origin: origin } })
+    const socket = new NodeWebSocket(`${SYNC}/${randomUUID()}`, origin === null ? {} : { headers: { Origin: origin } })
     socket.on('open', () => {
       socket.close()
       resolve(101)
@@ -206,6 +209,34 @@ function handshake(origin: string | null): Promise<number> {
     })
     socket.on('error', () => resolve(0))
   })
+}
+
+// --- the sync nodes behind the router ---------------------------------------------------------------
+
+const execFileAsync = promisify(execFile)
+/** The compose services that run a sync node. The nodes publish no port, so they are asked from inside. */
+const NODES = ['sync', 'sync-2'] as const
+
+interface NodeStatus {
+  node: string
+  documents: number
+  connections: number
+  fanout: string
+  loaded?: boolean
+}
+
+/** Ask one node about itself (and, with an id, whether it holds that document) through `docker compose exec`. */
+async function nodeStatus(service: string, documentId?: string): Promise<NodeStatus> {
+  const url = `http://127.0.0.1:1234/statusz${documentId === undefined ? '' : `?doc=${documentId}`}`
+  const script = `fetch(${JSON.stringify(url)}).then((r) => r.text()).then((t) => process.stdout.write(t))`
+  const { stdout } = await execFileAsync('docker', ['compose', 'exec', '-T', service, 'node', '-e', script], { timeout: 30_000 })
+  return JSON.parse(stdout) as NodeStatus
+}
+
+/** Which of the nodes hold this document right now. */
+async function holders(documentId: string): Promise<string[]> {
+  const answers = await Promise.all(NODES.map(async (service) => [service, await nodeStatus(service, documentId)] as const))
+  return answers.filter(([, status]) => status.loaded === true).map(([service]) => service)
 }
 
 // --- version history -----------------------------------------------------------------------------
@@ -580,6 +611,46 @@ try {
   await alice.request('POST', `${threadsUrl}/${standingId}/comments`, { body: 'A comment after the demotion' })
   await pause(800)
   check('and stops hearing about new comments', notices(cBob) === demotedNotices)
+
+  step('12. More than one sync node: where a document lives, and that it stays there')
+  const nodeStates = await Promise.all(NODES.map((service) => nodeStatus(service)))
+  check('both nodes are running, with different names', new Set(nodeStates.map((s) => s.node)).size === NODES.length)
+  check('and each is linked to the others through Redis', nodeStates.every((s) => s.fanout === 'up'))
+
+  const placed: Array<{ id: string; client: Client }> = []
+  for (let n = 0; n < 12; n += 1) {
+    const id = String(at((await alice.request('POST', '/api/documents', { title: `Placement ${n}` })).json, 'id'))
+    placed.push({ id, client: track(open(id, ticketFrom(alice, id))) })
+  }
+  check('twelve documents open through the router', await waitFor(() => placed.every((p) => p.client.synced()), 'all to sync', 20_000))
+  const placement = await Promise.all(placed.map(async (p) => ({ id: p.id, on: await holders(p.id) })))
+  check('each document is open on exactly ONE node', placement.every((p) => p.on.length === 1), JSON.stringify(placement.map((p) => p.on)))
+  check('and the documents are spread over both nodes', NODES.every((service) => placement.some((p) => p.on[0] === service)), JSON.stringify(placement.map((p) => p.on)))
+
+  const first = placed[0] as { id: string; client: Client }
+  await alice.request('POST', `/api/documents/${first.id}/members`, { email: bobUser.email, role: 'editor' })
+  const bobSecond = track(open(first.id, ticketFrom(bob, first.id)))
+  check('a second person opening the same document joins it on the same node', await waitFor(() => bobSecond.synced(), 'Bob to sync'))
+  first.client.ydoc.getMap('probe').set('where', 'together')
+  check('and sees the first person’s edit', await waitFor(() => bobSecond.ydoc.getMap('probe').get('where') === 'together', 'the edit'))
+  check('with the document still on one node only', (await holders(first.id)).length === 1)
+
+  // Stop using three documents, wait until their node lets them go, and open them again: they must come back to the same node.
+  const sample = placement.slice(1, 4)
+  for (const p of sample) placed.find((x) => x.id === p.id)?.client.destroy()
+  let unloaded = false
+  for (const deadline = Date.now() + 25_000; Date.now() < deadline && !unloaded; ) {
+    unloaded = (await Promise.all(sample.map((p) => holders(p.id)))).every((h) => h.length === 0)
+    if (!unloaded) await pause(1_000)
+  }
+  check('a document nobody has open is let go by its node', unloaded)
+  const comeBack = sample.map((p) => ({ ...p, client: track(open(p.id, ticketFrom(alice, p.id))) }))
+  await waitFor(() => comeBack.every((p) => p.client.synced()), 'the reopened documents to sync', 20_000)
+  const after = await Promise.all(comeBack.map(async (p) => ({ before: p.on[0], now: (await holders(p.id))[0] })))
+  check('reopened later, each document goes back to the node it was on before', after.every((p) => p.before === p.now), JSON.stringify(after))
+
+  const wrongPath = track(open(first.id, ticketFrom(alice, first.id), { path: randomUUID() }))
+  check('a connection routed for one document cannot be used to open another (the path must match)', await waitFor(() => wrongPath.rejected() === 'Forbidden', 'a rejection'))
 } catch (error) {
   failures += 1
   console.error('\nUnexpected failure:', error)

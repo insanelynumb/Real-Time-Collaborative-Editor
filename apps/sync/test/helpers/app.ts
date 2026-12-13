@@ -4,6 +4,7 @@ import { loadConfig, type Config } from '../../src/config.js'
 import { checkDatabase, createDocumentStore, type DocumentStore } from '../../src/db/document-store.js'
 import { createPool, type Pool } from '../../src/db/pool.js'
 import type { Queryable } from '../../src/db/version-store.js'
+import { createFanout } from '../../src/fanout.js'
 import { createLogger } from '../../src/logger.js'
 import { createSyncApp, type SyncApp } from '../../src/server.js'
 import { createMemoryCommentEvents } from './comment-events.js'
@@ -68,6 +69,12 @@ export interface TestAppOptions {
   /** Control time (maximum connection age). */
   clock?: () => number
   sweepIntervalMs?: number
+  /**
+   * Keep this node's documents in step with other nodes through the REAL Redis. Nodes that should
+   * talk to each other share a `prefix`; give each test its own so parallel tests never overhear one
+   * another (Redis channels are global to the server).
+   */
+  fanout?: { prefix: string; /** Another address for the node to reach Redis at (a proxy a test can cut). */ url?: string }
 }
 
 export async function startTestApp(
@@ -77,11 +84,15 @@ export async function startTestApp(
   const config = testConfig(overrides)
   const logger = createLogger(config.logLevel)
   const pool = createPool(config, logger)
-  const store = createDocumentStore(pool, {
-    autoIntervalMs: config.versions.autoIntervalMs,
-    autoMax: config.versions.autoMax,
-    logger,
-  })
+  const store = createDocumentStore(
+    pool,
+    {
+      autoIntervalMs: config.versions.autoIntervalMs,
+      autoMax: config.versions.autoMax,
+      logger,
+    },
+    { format: config.stateFormat },
+  )
   const permissions = createMemoryPermissionEvents()
   const comments = createMemoryCommentEvents()
   const app = createSyncApp({
@@ -93,6 +104,9 @@ export async function startTestApp(
     ticketKeys: options.ticketKeys ?? issuer.keys,
     permissionEvents: permissions.events,
     commentEvents: comments.events,
+    ...(options.fanout
+      ? { fanout: createFanout({ url: options.fanout.url ?? inject('redisUrl'), nodeId: config.name, prefix: options.fanout.prefix, logger }) }
+      : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.sweepIntervalMs ? { sweepIntervalMs: options.sweepIntervalMs } : {}),
   })

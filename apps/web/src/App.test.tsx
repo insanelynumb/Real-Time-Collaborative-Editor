@@ -11,6 +11,7 @@ import * as Y from 'yjs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App from './App.tsx'
+import { SYNC_URL } from './config.ts'
 import { cacheDocument, cacheMe, listCachedDocuments, localDatabaseName, noteLocalCopy, readCachedDocument, readCachedMe } from './offline/localStore.ts'
 import { FRIEND, FakeApi, OWNER, apiError } from './test/fakeApi.ts'
 
@@ -406,7 +407,8 @@ describe('opening a document: connecting', () => {
     await waitFor(() => expect(fake.instances).toHaveLength(1))
 
     expect(live().config.name).toBe(DOC)
-    expect(live().config.url).toBe('ws://localhost:1234')
+    // The document id is the URL path: it is what the router uses to send everyone editing this document to one node.
+    expect(live().config.url).toBe(`${SYNC_URL.replace(/\/+$/, '')}/${DOC}`)
 
     // The provider calls `token` on every connect and reconnect; each call must be a NEW ticket request.
     expect(api.callsTo('POST', /ticket/)).toHaveLength(0)

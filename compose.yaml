@@ -76,7 +76,9 @@ services:
       retries: 6
       start_period: 15s
 
-  sync:
+  # Sync nodes. There are two, behind the router below, which sends every document to the same node each
+  # time (docs/adr/0015). They share one definition: `sync` is node 1 and `sync-2` copies it.
+  sync: &sync-node
     build:
       context: .
       dockerfile: apps/sync/Dockerfile
@@ -88,9 +90,9 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
-    environment:
-      SYNC_PORT: "1234" # container-internal port; the published host port is SYNC_PORT from .env
-      SYNC_NAME: ${SYNC_NAME:-sync-local-1}
+    environment: &sync-env
+      SYNC_PORT: "1234" # container-internal; nodes publish no port: only the router is reachable from outside
+      SYNC_NAME: sync-1
       SYNC_LOG_LEVEL: ${SYNC_LOG_LEVEL:-info}
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       # Who may connect: a holder of a ticket signed by Django (public keys fetched from the API),
@@ -104,11 +106,23 @@ services:
       SYNC_VERSION_AUTO_INTERVAL_SECONDS: ${SYNC_VERSION_AUTO_INTERVAL_SECONDS:-600}
       SYNC_VERSION_AUTO_MAX: ${SYNC_VERSION_AUTO_MAX:-100}
       SYNC_VERSION_NAMED_MAX: ${SYNC_VERSION_NAMED_MAX:-200}
+      # Behind the router (docs/adr/0015). The router is the one proxy in front of a node, so the client
+      # address is read from the last X-Forwarded-For entry; and a connection must come in on the path
+      # "/<document id>", which is what the router used to pick this node.
+      SYNC_TRUSTED_PROXY_COUNT: "1"
+      SYNC_REQUIRE_DOCUMENT_PATH: "true"
+      # Keeps a document in step across the nodes (through Redis) for the moments it is open on both.
+      SYNC_FANOUT: "true"
+      SYNC_FANOUT_PREFIX: ${SYNC_FANOUT_PREFIX:-collab-sync}
+      # WebSocket connections one client address may open per minute (the address comes from the router).
+      SYNC_UPGRADE_RATE_LIMIT_PER_MINUTE: ${SYNC_UPGRADE_RATE_LIMIT_PER_MINUTE:-60}
+      # Which encoding new saves use (docs/adr/0016). Leave at 2, except during a rolling deploy from a release
+      # that predates it: set 1 first, and switch to 2 once no old node is left (docs/runbooks/storage-format.md).
+      SYNC_STATE_FORMAT: ${SYNC_STATE_FORMAT:-2}
     # The sync service owns its own schema (see apps/sync/migrations). Dev convenience: migrate on
-    # start. In production run `node dist/migrate.js` as a separate release step.
+    # start. In production run `node dist/migrate.js` as a separate release step. (Safe with several
+    # nodes starting together: the runner takes a Postgres advisory lock.)
     command: ["sh", "-c", "node dist/migrate.js && exec node dist/index.js"]
-    ports:
-      - "127.0.0.1:${SYNC_PORT:-1234}:1234"
     # Must exceed SYNC_SHUTDOWN_TIMEOUT_MS (20s) so Docker never SIGKILLs a graceful flush.
     stop_grace_period: 25s
     healthcheck:
@@ -121,6 +135,37 @@ services:
       timeout: 5s
       retries: 6
       start_period: 15s
+
+  sync-2:
+    <<: *sync-node
+    environment:
+      <<: *sync-env
+      SYNC_NAME: sync-2
+
+  # The only way in from outside. It forwards a WebSocket to /<document id> to the node that id hashes to,
+  # and nothing else (docs/adr/0015). Build context is the repository root, like the other images.
+  sync-router:
+    build:
+      context: .
+      dockerfile: apps/router/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      sync:
+        condition: service_healthy
+      sync-2:
+        condition: service_healthy
+    environment:
+      # The nodes, as host:port. nginx looks the names up once, when it starts.
+      SYNC_NODES: sync:1234,sync-2:1234
+      ROUTER_MAX_CONNECTIONS_PER_IP: ${ROUTER_MAX_CONNECTIONS_PER_IP:-200}
+    ports:
+      - "127.0.0.1:${SYNC_PORT:-1234}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
 
   web:
     build:

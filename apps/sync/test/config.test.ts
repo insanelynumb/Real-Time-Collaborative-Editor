@@ -43,10 +43,17 @@ describe('loadConfig', () => {
       permissionChannel: 'collab:perm-changed',
       commentChannel: 'collab:comments-changed',
       maxConnectionAgeMs: 900_000,
+      fanout: true,
+      fanoutPrefix: 'collab-sync',
+      requireDocumentPath: false,
+      stateFormat: 2,
       upgradeLimitPerMinute: 60,
       trustedProxyCount: 0,
       messageRatePerSecond: 50,
       messageBurst: 200,
+      messageBytesPerSecond: 1024 * 1024,
+      maxConnections: 5_000,
+      maxDocuments: 2_000,
     })
   })
 
@@ -94,6 +101,23 @@ describe('loadConfig', () => {
 
   it('treats empty strings as unset instead of coercing them to 0', () => {
     expect(loadConfig({ ...REQUIRED, SYNC_PORT: '' }).port).toBe(1234)
+  })
+
+  it('reads the load-shedding limits, and refuses nonsense for them', () => {
+    expect(
+      loadConfig({ ...REQUIRED, SYNC_MAX_CONNECTIONS: '10', SYNC_MAX_DOCUMENTS: '3', SYNC_MESSAGE_BYTES_PER_SECOND: '2048' }),
+    ).toMatchObject({ maxConnections: 10, maxDocuments: 3, messageBytesPerSecond: 2048 })
+    expect(errorMessage({ ...REQUIRED, SYNC_MAX_CONNECTIONS: '0' })).toContain('SYNC_MAX_CONNECTIONS')
+    expect(errorMessage({ ...REQUIRED, SYNC_MAX_DOCUMENTS: '-5' })).toContain('SYNC_MAX_DOCUMENTS')
+    expect(errorMessage({ ...REQUIRED, SYNC_MESSAGE_BYTES_PER_SECOND: '10' })).toContain('SYNC_MESSAGE_BYTES_PER_SECOND')
+  })
+
+  it('reads the multi-node settings, and accepts only true or false for the switches', () => {
+    expect(
+      loadConfig({ ...REQUIRED, SYNC_FANOUT: 'false', SYNC_FANOUT_PREFIX: 'prod-eu', SYNC_REQUIRE_DOCUMENT_PATH: 'true' }),
+    ).toMatchObject({ fanout: false, fanoutPrefix: 'prod-eu', requireDocumentPath: true })
+    expect(errorMessage({ ...REQUIRED, SYNC_FANOUT: 'yes' })).toContain('SYNC_FANOUT')
+    expect(errorMessage({ ...REQUIRED, SYNC_REQUIRE_DOCUMENT_PATH: '1' })).toContain('SYNC_REQUIRE_DOCUMENT_PATH')
   })
 
   it('listens on all interfaces unless told otherwise, and accepts only an IP address as the host', () => {

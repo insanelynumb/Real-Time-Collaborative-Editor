@@ -4,6 +4,7 @@ import { checkDatabase, createDocumentStore } from './db/document-store.js'
 import { createPool } from './db/pool.js'
 import { createLogger } from './logger.js'
 import { createRedisCommentEvents } from './comments.js'
+import { createFanout } from './fanout.js'
 import { createRedisPermissionEvents } from './permissions.js'
 import { createSyncApp } from './server.js'
 
@@ -23,11 +24,15 @@ const pool = createPool(config, logger)
 const app = createSyncApp({
   config,
   logger,
-  store: createDocumentStore(pool, {
-    autoIntervalMs: config.versions.autoIntervalMs,
-    autoMax: config.versions.autoMax,
-    logger,
-  }),
+  store: createDocumentStore(
+    pool,
+    {
+      autoIntervalMs: config.versions.autoIntervalMs,
+      autoMax: config.versions.autoMax,
+      logger,
+    },
+    { format: config.stateFormat },
+  ),
   versionDb: pool,
   checkDatabase: () => checkDatabase(pool),
   ticketKeys: createRemoteKeys(config.ticket.jwksUrl),
@@ -41,6 +46,9 @@ const app = createSyncApp({
     channel: config.commentChannel,
     logger,
   }),
+  ...(config.fanout
+    ? { fanout: createFanout({ url: config.redisUrl, nodeId: config.name, prefix: config.fanoutPrefix, logger }) }
+    : {}),
 })
 
 let stopping = false

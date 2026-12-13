@@ -16,6 +16,30 @@ export function isAllowedOrigin(
   return allowed.has(origin)
 }
 
+export type DocumentPath = { kind: 'none' } | { kind: 'invalid' } | { kind: 'document'; id: string }
+
+/**
+ * The document a WebSocket handshake's URL path names: `/<id>` (one segment; a trailing slash is
+ * tolerated). `none` means the path says nothing (`/`), and `invalid` means it says something we
+ * will not route (several segments, or a path that cannot be parsed).
+ *
+ * Behind the router the path is the ROUTING KEY: it decides which node the connection reaches. The
+ * connection also names a document in its first message. The two must agree, or someone could open a
+ * socket routed for document A and use it to load document B onto A's node.
+ */
+export function documentIdInPath(url: string | undefined): DocumentPath {
+  if (url === undefined) return { kind: 'none' }
+  let pathname: string
+  try {
+    pathname = new URL(url, 'http://placeholder.invalid').pathname
+  } catch {
+    return { kind: 'invalid' }
+  }
+  const trimmed = pathname.replace(/^\/+|\/+$/g, '')
+  if (trimmed === '') return { kind: 'none' }
+  return trimmed.includes('/') ? { kind: 'invalid' } : { kind: 'document', id: trimmed }
+}
+
 /**
  * The address of whoever opened this connection.
  *

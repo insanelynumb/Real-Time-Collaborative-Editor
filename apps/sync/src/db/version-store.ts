@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import type { QueryResult, QueryResultRow } from 'pg'
 
 import { assertDocumentId } from '../document-id.js'
+import { asV1, asV2, isStateFormat, type StateFormat } from './state-codec.js'
 
 /**
  * The SQL behind version history (migration 0002). Everything takes a `Queryable` so the same code
@@ -32,7 +33,10 @@ export interface NewVersion {
   documentId: string
   kind: VersionKind
   label?: string
+  /** The saved bytes, in `format`. */
   state: Uint8Array
+  /** Which Yjs encoding `state` is in. Default 1, which is what every row written before format 2 existed holds. */
+  format?: StateFormat
   capturedAt: Date
   createdBy?: { id: string; name: string }
 }
@@ -63,8 +67,22 @@ function toMeta(row: VersionRow): VersionMeta {
   }
 }
 
-export function hashState(state: Uint8Array): Buffer {
-  return createHash('sha256').update(state).digest()
+/**
+ * The identity of a state, for "is this exact state already in the history?".
+ *
+ * It is the hash of the state in its FORMAT 2 form, whatever format it is stored in, so the same
+ * document written down as format 1 or as format 2 has one identity. (Hashing the stored bytes would
+ * make a version saved before format 2 existed look different from the same document stored after.)
+ */
+export function hashState(state: Uint8Array, format: StateFormat = 1): Buffer {
+  let canonical = state
+  try {
+    canonical = asV2({ bytes: state, format })
+  } catch {
+    // Not a valid Yjs update (a damaged version): it can have no canonical form, so it is identified
+    // by its bytes. Hashing must never fail, or a damaged state could not even be recorded as damaged.
+  }
+  return createHash('sha256').update(canonical).digest()
 }
 
 export interface AutoSnapshotInput {
@@ -99,15 +117,16 @@ export async function insertVersion(db: Queryable, version: NewVersion): Promise
   assertDocumentId(version.documentId)
   const { rows } = await db.query<VersionRow>(
     `INSERT INTO document_versions
-       (document_id, kind, label, state, state_hash, bytes, created_by_id, created_by_name, captured_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       (document_id, kind, label, state, format, state_hash, bytes, created_by_id, created_by_name, captured_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      RETURNING ${META_COLUMNS}`,
     [
       version.documentId,
       version.kind,
       version.label ?? null,
       Buffer.from(version.state),
-      hashState(version.state),
+      version.format ?? 1,
+      hashState(version.state, version.format ?? 1),
       version.state.byteLength,
       version.createdBy?.id ?? null,
       version.createdBy?.name ?? null,
@@ -132,19 +151,25 @@ export async function listVersions(db: Queryable, documentId: string, limit: num
   return rows.map(toMeta)
 }
 
+/**
+ * One version, with its state as a FORMAT 1 update whatever it is stored as: callers (the preview, the
+ * restore) never have to know that a second storage format exists.
+ */
 export async function getVersion(
   db: Queryable,
   documentId: string,
   versionId: string,
 ): Promise<{ meta: VersionMeta; state: Uint8Array } | null> {
   assertDocumentId(documentId)
-  const { rows } = await db.query<VersionRow & { state: Buffer }>(
-    `SELECT ${META_COLUMNS}, state FROM document_versions WHERE document_id = $1 AND id = $2`,
+  const { rows } = await db.query<VersionRow & { state: Buffer; format: number }>(
+    `SELECT ${META_COLUMNS}, state, format FROM document_versions WHERE document_id = $1 AND id = $2`,
     [documentId, versionId],
   )
   const row = rows[0]
   if (!row) return null
-  return { meta: toMeta(row), state: new Uint8Array(row.state.buffer, row.state.byteOffset, row.state.byteLength) }
+  if (!isStateFormat(row.format)) throw new Error(`version ${versionId} has an unknown state format (${row.format})`)
+  const bytes = new Uint8Array(row.state.buffer, row.state.byteOffset, row.state.byteLength)
+  return { meta: toMeta(row), state: asV1({ bytes, format: row.format }) }
 }
 
 export async function deleteVersion(db: Queryable, documentId: string, versionId: string): Promise<boolean> {

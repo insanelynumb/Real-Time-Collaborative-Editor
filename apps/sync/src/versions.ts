@@ -13,14 +13,15 @@ import {
   countVersions,
   deleteVersion,
   getVersion,
-  hashState,
   historySummary,
   insertVersion,
   listVersions,
   pruneVersions,
+  hashState,
   type Queryable,
   type VersionMeta,
 } from './db/version-store.js'
+import { encodeDocument, type StateFormat } from './db/state-codec.js'
 import type { Logger } from './logger.js'
 
 /**
@@ -202,6 +203,8 @@ export interface VersionServiceOptions {
   logger: Logger
   /** Named versions allowed per document. */
   namedMax: number
+  /** The format a live document is saved to history in (the same one the document store writes). Default 2. */
+  stateFormat?: StateFormat
   /** Overridable so tests can control time. */
   clock?: () => number
 }
@@ -211,7 +214,7 @@ export interface VersionService {
   handle(message: Pick<onStatelessPayload, 'connection' | 'document' | 'documentName' | 'payload'>): Promise<void>
 }
 
-export function createVersionService({ db, logger, namedMax, clock = Date.now }: VersionServiceOptions): VersionService {
+export function createVersionService({ db, logger, namedMax, stateFormat = 2, clock = Date.now }: VersionServiceOptions): VersionService {
   const queue = new KeyedQueue(MAX_QUEUE_DEPTH)
 
   function send(connection: Connection, message: unknown): void {
@@ -246,15 +249,16 @@ export function createVersionService({ db, logger, namedMax, clock = Date.now }:
       }
       document.on('update', mark)
       try {
-        const state = Y.encodeStateAsUpdate(document)
+        const live = encodeDocument(document, stateFormat)
         // If this exact state is already somewhere in the history, it is already safe.
-        const history = await historySummary(db, documentName, hashState(state))
+        const history = await historySummary(db, documentName, hashState(live.bytes, live.format))
         const saved = history.alreadyInHistory
           ? null
           : await insertVersion(db, {
               documentId: documentName,
               kind: 'before-restore',
-              state,
+              state: live.bytes,
+              format: live.format,
               capturedAt: new Date(clock()),
               createdBy: { id: context.user.id, name: context.presence.name },
             })
@@ -274,12 +278,21 @@ export function createVersionService({ db, logger, namedMax, clock = Date.now }:
 
   const isHistoryUser = (context: ConnectionContext): boolean => canWriteContent(context.role)
 
-  /** Tell every editor and owner connected to this document that the history list changed. */
+  /**
+   * Tell every editor and owner connected to this node that the history list changed.
+   *
+   * Sent connection by connection, NOT with `document.broadcastStateless(..., filter)`. When the same
+   * document is open on two nodes the fan-out relays a broadcast to the other node, and a relayed
+   * broadcast loses its filter: viewers there would be told. This notice has no content, but "somebody
+   * saved a version" is still something only people who can see history should hear.
+   * (An editor on the OTHER node therefore does not get the live refresh; their list reloads when
+   * they reopen the panel. That only matters in the short window when one document is on two nodes.)
+   */
   function announceChange(document: Document): void {
-    document.broadcastStateless(JSON.stringify({ type: 'versions.changed' }), (other) => {
+    for (const other of document.getConnections()) {
       const otherContext = other.context as ConnectionContext | undefined
-      return otherContext !== undefined && isHistoryUser(otherContext)
-    })
+      if (otherContext !== undefined && isHistoryUser(otherContext)) send(other, { type: 'versions.changed' })
+    }
   }
 
   async function perform(
@@ -319,11 +332,13 @@ export function createVersionService({ db, logger, namedMax, clock = Date.now }:
         if ((await countVersions(db, documentName, 'named')) >= namedMax) throw new VersionError('limit-reached')
 
         // The LIVE document, not the database row: the row can be several seconds behind.
+        const live = encodeDocument(document, stateFormat)
         const created = await insertVersion(db, {
           documentId: documentName,
           kind: 'named',
           label,
-          state: Y.encodeStateAsUpdate(document),
+          state: live.bytes,
+          format: live.format,
           capturedAt: new Date(clock()),
           createdBy: { id: context.user.id, name: context.presence.name },
         })

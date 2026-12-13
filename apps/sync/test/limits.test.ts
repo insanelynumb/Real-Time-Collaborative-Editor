@@ -62,6 +62,27 @@ describe('RateLimiter', () => {
 })
 
 describe('TokenBucket', () => {
+  it('counts bytes when a message takes its size as the cost, and takes nothing when it cannot pay', () => {
+    let now = 0
+    const bucket = new TokenBucket(1000, 100, () => now) // a 1000-byte burst, refilling 100 bytes a second
+
+    expect(bucket.take(600)).toBe(true)
+    expect(bucket.take(600)).toBe(false) // 400 left: refused, and it must not have taken the 400
+    expect(bucket.take(400)).toBe(true)
+    expect(bucket.take(1)).toBe(false)
+
+    now = 3_000 // 3 seconds: 300 bytes back
+    expect(bucket.take(301)).toBe(false)
+    expect(bucket.take(300)).toBe(true)
+  })
+
+  it('lets one whole maximum-size message through when the bucket is full, whatever the sustained rate', () => {
+    const bucket = new TokenBucket(8 * 1024 * 1024, 1024, () => 0)
+
+    expect(bucket.take(8 * 1024 * 1024)).toBe(true)
+    expect(bucket.take(1)).toBe(false)
+  })
+
   it('allows a burst up to its capacity, then refuses', () => {
     const bucket = new TokenBucket(3, 1, () => 0)
 

@@ -160,8 +160,14 @@ jobs:
           curl --fail --silent --show-error "http://127.0.0.1:${API_PORT}/healthz"
           curl --fail --silent --show-error "http://127.0.0.1:${API_PORT}/readyz"
           curl --fail --silent --show-error "http://127.0.0.1:${SYNC_PORT}/healthz"
-          # Readiness must include a working, migrated database.
-          curl --fail --silent --show-error "http://127.0.0.1:${SYNC_PORT}/readyz" | grep --fixed-strings '"database":"ok"'
+          # The sync port is the ROUTER. It forwards a WebSocket to a document path and nothing else, so a node's
+          # operational endpoints are not reachable from outside (docs/adr/0015).
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:${SYNC_PORT}/readyz")" = 404
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:${SYNC_PORT}/statusz")" = 404
+          # Each node answers from inside, and readiness must include a working, migrated database.
+          for node in sync sync-2; do
+            docker compose exec -T "$node" node -e "fetch('http://127.0.0.1:1234/readyz').then(async (r) => { process.stdout.write(await r.text()); process.exit(r.ok ? 0 : 1) })" | grep --fixed-strings '"database":"ok"'
+          done
           # The web app, including a client-side route that only works if the SPA fallback is configured.
           curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:${WEB_PORT}/"
           curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:${WEB_PORT}/d/92238aaf-14af-4afd-b598-b6fba615ae83"

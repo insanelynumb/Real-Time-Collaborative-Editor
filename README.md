@@ -2,7 +2,7 @@
 
 A collaborative rich-text editor where several people edit the same document at once and every edit merges: no overwriting, no lost work, even across disconnects. People sign in, own documents, share them with specific people or by link, and the server enforces who may read and who may write.
 
-> **Status: Phase 3C (comments) complete, which finishes Phase 3.** On top of version history and export (3B), presence and offline (3A) and the Phase 2 accounts, roles and signed tickets, people who may comment can now select words, start a discussion about them, reply, resolve and reopen threads, and see the highlights stay on the right words while others keep typing. See the [roadmap](#roadmap) and [Known limitations](#known-limitations).
+> **Status: Phase 4 (scale and reliability) complete.** The sync tier now runs as **more than one node** behind a router that sends every document to the same node, with Redis keeping a document correct for the brief moments it is open on two. Stored documents use a denser encoding with a verified compaction job, nodes shed load instead of falling over, and there are **load and chaos tests** (kill a node, stop Redis, stop Postgres while people type) plus a **restore drill** that proves point-in-time recovery. On top of comments (3C), version history and export (3B), presence and offline (3A) and the Phase 2 accounts, roles and signed tickets. A few failure cases are knowingly left open: see [Known limitations](#known-limitations) and the [roadmap](#roadmap).
 
 ## What works today
 
@@ -21,22 +21,23 @@ A collaborative rich-text editor where several people edit the same document at 
 
 ## How it works
 
-Documents are **Yjs** CRDTs: tiny binary updates that can arrive late, out of order or twice and still converge. The browser edits with **Tiptap/ProseMirror**; a **Hocuspocus** server relays updates and saves them to **PostgreSQL**. **Django** is the control plane: it knows who people are and what they may do, and it signs a **60-second ticket** per document that the sync service verifies before letting a connection in. Redis carries "this person's access changed" messages so the sync service can drop connections immediately.
+Documents are **Yjs** CRDTs: tiny binary updates that can arrive late, out of order or twice and still converge. The browser edits with **Tiptap/ProseMirror**; a **Hocuspocus** server relays updates and saves them to **PostgreSQL**. An **nginx router** sends everyone on a document to the same sync node (two nodes run by default). **Django** is the control plane: it knows who people are and what they may do, and it signs a **60-second ticket** per document that the sync service verifies before letting a connection in. Redis carries "this person's access changed" messages so the sync service can drop connections immediately, and keeps a document in step across nodes for the moments it is open on two.
 
-Read [docs/architecture.md](docs/architecture.md) for the design and [docs/adr/](docs/adr/README.md) for why each choice was made.
+Read [docs/architecture.md](docs/architecture.md) for the design, [docs/adr/](docs/adr/README.md) for why each choice was made, and [docs/runbooks/](docs/runbooks/) for operating it.
 
 ## Repository layout
 
 ```
 apps/
   api/       Django control plane: accounts, documents/sharing, tickets, JWKS, health, admin
-  sync/      Node/TypeScript sync service: Hocuspocus, ticket auth, persistence, version history, its own SQL migrations
+  sync/      Node/TypeScript sync service: Hocuspocus, ticket auth, persistence, version history, its own SQL migrations; load and chaos tools in scripts/
+  router/    nginx: sends each document's WebSocket to one sync node (the only sync port published)
   web/       React + Vite + Tiptap client (served by nginx, which also proxies /api to Django)
 packages/
   editor-schema/   the Tiptap schema shared by web and sync (it is part of the data format)
-docs/        architecture and decision records
-scripts/     helper scripts (.env bootstrap)
-compose.yaml   local stack: postgres, redis, api, sync, web
+docs/        architecture, decision records, and runbooks (docs/runbooks)
+scripts/     helper scripts (.env bootstrap, the restore drill)
+compose.yaml   local stack: postgres, redis, api, two sync nodes, the router, web
 Makefile       the command entry point: run `make help`
 ```
 
@@ -60,7 +61,7 @@ Open **http://localhost:5173**, choose **Create account**, then **New document**
 |---|---|
 | The editor | http://localhost:5173 |
 | API health | http://localhost:8010/healthz · http://localhost:8010/readyz |
-| Sync service health | http://localhost:1234/healthz · http://localhost:1234/readyz |
+| Sync router health | http://localhost:1234/healthz (the router only; the nodes publish no port: see [the cluster runbook](docs/runbooks/cluster.md) to look inside one) |
 | Django admin | http://localhost:8010/admin/ (create an admin with `cd apps/api && uv run python manage.py createsuperuser`) |
 
 Stop with `make down` (the database volume is kept; `docker compose down -v` also deletes your accounts and documents).
@@ -95,14 +96,19 @@ make check       # lint + type-check + all tests: exactly what CI runs
 make test        # tests only
 make lint        # ruff + eslint
 make typecheck   # mypy (strict) + tsc
-make e2e         # 107 end-to-end checks against the RUNNING stack (run `make up` first)
+make e2e         # 118 end-to-end checks against the RUNNING stack (run `make up` first)
+make compact     # convert stored documents to the denser format (ARGS=--dry-run to preview; docs/runbooks/storage-format.md)
+make backup      # dump the database to backups/ (git-ignored)
+make restore-drill   # prove point-in-time recovery on a throwaway Postgres (docs/runbooks/backup-and-restore.md)
 ```
 
-The API and sync tests need Postgres and Redis (`make infra-up`; `make test-api` and `make test-sync` do it for you). Each test run creates and drops its own throwaway database. `make e2e` registers throwaway accounts, and registration is rate limited per address (10 an hour), so after several runs use `make reset-limits` (development only: it empties the API's Redis cache database).
+Load and chaos tests are run on a **throwaway** stack, never the real one: see [docs/runbooks/load-and-chaos.md](docs/runbooks/load-and-chaos.md).
+
+The API and sync tests need Postgres and Redis (`make infra-up`; `make test-api` and `make test-sync` do it for you). Each test run creates and drops its own throwaway database. `make e2e` registers throwaway accounts, and registration is rate limited per address (10 an hour), so after several runs use `make reset-limits` (development only: it empties the API's Redis cache database). The sync nodes also limit WebSocket connections per address (60 a minute, kept in each node's memory, so `make reset-limits` does not clear it) and every e2e connection comes from one address: **if you run it again within a minute or two and section 12 fails with "timed out waiting for all to sync", wait a minute**; the log says `upgrade refused: too many connection attempts`.
 
 ## Configuration
 
-All configuration is environment variables. `.env.example` documents every one. `make env` creates `.env` (with random `DJANGO_SECRET_KEY` and `TICKET_SIGNING_SEED`) or, if one exists, **appends any variable it is missing without changing your values**. **`.env` is git-ignored: never commit it.** Default host ports (Postgres 5433, Redis 6380, API 8010, sync 1234, web 5173) were chosen to avoid clashes and can be changed in `.env`.
+All configuration is environment variables. `.env.example` documents every one. `make env` creates `.env` (with random `DJANGO_SECRET_KEY` and `TICKET_SIGNING_SEED`) or, if one exists, **appends any variable it is missing without changing your values**. **`.env` is git-ignored: never commit it.** Default host ports (Postgres 5433, Redis 6380, API 8010, sync 1234, web 5173) were chosen to avoid clashes and can be changed in `.env`. Port 1234 is the **router**; the two sync nodes behind it publish nothing.
 
 The settings you are most likely to touch:
 
@@ -134,7 +140,9 @@ The settings you are most likely to touch:
 
 **The editor says it can't open the document (reason: Forbidden).** The sync service refused the ticket. The usual cause is an old `.env` without `TICKET_SIGNING_SEED`: run `make env`, then `docker compose up -d` to recreate the containers. A page on a different origin than `SYNC_ALLOWED_ORIGINS` is refused too.
 
-**"Unavailable".** The sync service could not fetch Django's public keys (`SYNC_TICKET_JWKS_URL`). Check that the API is up (`docker compose ps`); the browser retries by itself.
+**"Unavailable".** The sync service could not fetch Django's public keys (`SYNC_TICKET_JWKS_URL`), or it is refusing something it cannot do right now (its node has lost Redis and does not hold this document yet, or it is at a limit). Check that the API and Redis are up (`docker compose ps`); the browser retries by itself.
+
+**A document will not open behind my own proxy.** Connections must arrive at `ws://host/<document id>`: the node refuses a URL whose path does not name the document in the ticket (`SYNC_REQUIRE_DOCUMENT_PATH`). A proxy that rewrites or drops the path breaks that, and breaks the routing too.
 
 **The page looks out of date after an upgrade.** The app is kept by a service worker so it can start offline; a new version takes over at once but is used from the *next* visit, so reload once. To force it: browser developer tools → Application → Service Workers → Unregister (and "Clear site data" if you also want to drop the saved offline copies).
 
@@ -163,7 +171,13 @@ The settings you are most likely to touch:
 - Offline, a document's saved title and role can be out of date; the server decides at the next connection. Creating, deleting and sharing documents need a connection.
 - The offline service worker needs HTTPS (or `localhost`). Its update flow (a new version replacing the old one) is configured but was only exercised for first install.
 - A cursor is shown only while that person's editor has focus (Tiptap's behaviour), so someone in a background tab has no visible caret, though they still appear in the "who is here" row.
-- Stored state is never compacted (Phase 4); documents with very long histories grow. Each saved version is a whole copy of the document, so version storage grows with document size (bounded by the retention settings above).
+- **Stored documents are denser, not smaller forever.** New saves use a more compact encoding and `make compact` converts the rest; the saving is real on heavily edited documents (measured 23 to 67%) and negligible on tiny ones. Each saved version is still a whole copy of the document, so version storage grows with document size (bounded by the retention settings above). **During a rolling deploy from an older release, set `SYNC_STATE_FORMAT=1` first** ([runbook](docs/runbooks/storage-format.md)).
+- **There is no limit on how large one document may grow.** A malicious editor is bounded only by a byte-rate limit per connection (1 MiB a second) and the connection limits. It needs a product decision.
+- **A document lives on one node.** A single very hot document cannot be spread over more nodes. One node reached its ceiling at about 3000 connections in the load test (on one laptop, generator and servers sharing it).
+- **Open source nginx cannot health-check.** While a sync node is down, each new connection to one of its documents spends one second finding that out; remove a node that stays down from the router's list ([runbook](docs/runbooks/cluster.md)).
+- **Failure cases knowingly left open** (details in [ADR 0015](docs/adr/0015-routing-and-fanout.md)): a connection arriving in the instant before a node notices Redis is gone can hang up to 30 seconds; a new document opened during a Postgres outage hangs about 20 seconds before the browser retries; version operations are serialised per node, not across nodes, and the "versions changed" notice is not relayed to the other node; cursor colours can collide for people on different nodes.
+- Nodes cannot **start** against a read-only database; a node that is already running just logs failed saves and carries on.
+- Redis has no persistence in the development stack (nothing in it is irreplaceable), and the development Postgres has no WAL archiving. Production backups are a runbook, proven by `make restore-drill`, not something the stack does for you.
 - **A document's history keeps text that was deleted from it.** Anyone who can edit can read earlier versions, so deleting something sensitive from the text does not remove it from the history until an owner deletes the versions containing it.
 - Any editor can restore a version, which replaces everyone's current text (after saving it as a safety version). There is no separate permission for it.
 - Automatic versions are coarse: edits made and replaced within one interval are not recoverable unless someone named a version. A restore cannot be undone with Ctrl+Z; use the "Before a restore" version it creates.
@@ -180,5 +194,5 @@ The settings you are most likely to touch:
 | 1 | CRDT core: Tiptap + Yjs editor, persistence, legacy data import, convergence tests | **Done** |
 | 2 | Identity and permissions: accounts, roles, signed tickets, read-only enforcement | **Done** |
 | 3 | Collaboration features. **3A** presence and offline, **3B** version history and export, **3C** comments | **Done** |
-| 4 | Scale and reliability: multi-node routing, compaction, load and chaos tests | Planned |
+| 4 | Scale and reliability: multi-node routing and fan-out, a denser stored format with verified compaction, load shedding, load and chaos tests, a drilled restore. A few failure cases are left open (see above) | **Done** |
 | 5 | Production readiness: IaC, observability, runbooks, security review | Planned |

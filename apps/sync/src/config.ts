@@ -79,6 +79,12 @@ const schema = z
     // Named versions allowed per document, so the history cannot be filled without limit.
     SYNC_VERSION_NAMED_MAX: z.coerce.number().int().min(1).max(1_000).default(200),
 
+    // --- Storage format (ADR 0016) ---
+    // Which Yjs encoding new saves are written in: 2 (denser; the default) or 1 (the original). Reading
+    // handles both, always. Set 1 DURING a rolling upgrade from a release that only understands format 1,
+    // then switch to 2 once every node is upgraded; see docs/runbooks/rolling-upgrade.md.
+    SYNC_STATE_FORMAT: z.enum(['1', '2']).default('2').transform((value) => (value === '1' ? (1 as const) : (2 as const))),
+
     // --- Who may connect (ADR 0008, ADR 0009) ---
     // Where the public keys that verify tickets are published (Django's /.well-known/jwks.json).
     SYNC_TICKET_JWKS_URL: z.string().regex(/^https?:\/\//, 'must be an http(s):// URL'),
@@ -98,6 +104,20 @@ const schema = z
     // fresh ticket (and so a fresh permission check). Bounds how stale a permission can be.
     SYNC_MAX_CONNECTION_AGE_SECONDS: z.coerce.number().int().min(10).max(86_400).default(900),
 
+    // --- Running more than one node (ADR 0015) ---
+    // Relay document changes between nodes through Redis. Normally a document lives on ONE node (the
+    // router sends everyone who opens it to the same place), but while a node is down, or being
+    // replaced, the same document can briefly be open on two. With this on, those two copies stay in
+    // step; with it off they would drift apart until one was reloaded. Turn it off only for a single node.
+    SYNC_FANOUT: z.enum(['true', 'false']).default('true').transform((value) => value === 'true'),
+    // Prefix for the Redis channels used by fan-out. All nodes of one deployment must share it, and
+    // two deployments sharing a Redis must differ.
+    SYNC_FANOUT_PREFIX: z.string().min(1).default('collab-sync'),
+    // Behind the router, the WebSocket URL path is "/<document id>" and the router picks the node
+    // from it. When this is on, a connection whose path is missing or names a different document than
+    // the one it asks for is refused, so a client cannot park a document on the wrong node.
+    SYNC_REQUIRE_DOCUMENT_PATH: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+
     // --- Abuse limits ---
     // New WebSocket connections allowed per client address per minute.
     SYNC_UPGRADE_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(60),
@@ -107,6 +127,18 @@ const schema = z
     // Messages per second one connection may send (sustained), and the short burst it may exceed that by.
     SYNC_MESSAGE_RATE_PER_SECOND: z.coerce.number().min(1).default(50),
     SYNC_MESSAGE_BURST: z.coerce.number().int().min(1).default(200),
+    // BYTES per second one connection may send (sustained). The burst is one whole maximum-size message, so a
+    // legitimate first sync of a big document always fits. Without this, a single editor could send 50 messages
+    // a second of up to SYNC_MAX_PAYLOAD_BYTES each and fill a node's memory and the database.
+    SYNC_MESSAGE_BYTES_PER_SECOND: z.coerce.number().int().min(1024).default(1024 * 1024),
+
+    // --- Load shedding (ADR 0016): what one node will take on before it says "not here, try again" ---
+    // Open WebSockets, counting ones that have not finished authenticating. Over this, a new connection is
+    // refused with HTTP 503 and a Retry-After, and the browser tries again.
+    SYNC_MAX_CONNECTIONS: z.coerce.number().int().min(1).default(5_000),
+    // Documents held in memory at once. A document that is not already open here is refused over this (the
+    // browser is told "unavailable" and retries); people joining a document that IS open here are never refused.
+    SYNC_MAX_DOCUMENTS: z.coerce.number().int().min(1).default(2_000),
   })
   .superRefine((value, ctx) => {
     if (value.SYNC_STORE_MAX_DEBOUNCE_MS < value.SYNC_STORE_DEBOUNCE_MS) {
@@ -139,16 +171,23 @@ export interface Config {
   maxPayloadBytes: number
   saveRetry: { baseMs: number; maxMs: number }
   versions: { autoIntervalMs: number; autoMax: number; namedMax: number }
+  stateFormat: 1 | 2
   ticket: { jwksUrl: string; issuer: string; audience: string }
   allowedOrigins: readonly string[]
   redisUrl: string
   permissionChannel: string
   commentChannel: string
   maxConnectionAgeMs: number
+  fanout: boolean
+  fanoutPrefix: string
+  requireDocumentPath: boolean
   upgradeLimitPerMinute: number
   trustedProxyCount: number
   messageRatePerSecond: number
   messageBurst: number
+  messageBytesPerSecond: number
+  maxConnections: number
+  maxDocuments: number
 }
 
 export class ConfigError extends Error {
@@ -196,6 +235,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       autoMax: data.SYNC_VERSION_AUTO_MAX,
       namedMax: data.SYNC_VERSION_NAMED_MAX,
     },
+    stateFormat: data.SYNC_STATE_FORMAT,
     ticket: {
       jwksUrl: data.SYNC_TICKET_JWKS_URL,
       issuer: data.SYNC_TICKET_ISSUER,
@@ -206,9 +246,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     permissionChannel: data.SYNC_PERMISSION_CHANNEL,
     commentChannel: data.SYNC_COMMENT_CHANNEL,
     maxConnectionAgeMs: data.SYNC_MAX_CONNECTION_AGE_SECONDS * 1000,
+    fanout: data.SYNC_FANOUT,
+    fanoutPrefix: data.SYNC_FANOUT_PREFIX,
+    requireDocumentPath: data.SYNC_REQUIRE_DOCUMENT_PATH,
     upgradeLimitPerMinute: data.SYNC_UPGRADE_RATE_LIMIT_PER_MINUTE,
     trustedProxyCount: data.SYNC_TRUSTED_PROXY_COUNT,
     messageRatePerSecond: data.SYNC_MESSAGE_RATE_PER_SECOND,
     messageBurst: data.SYNC_MESSAGE_BURST,
+    messageBytesPerSecond: data.SYNC_MESSAGE_BYTES_PER_SECOND,
+    maxConnections: data.SYNC_MAX_CONNECTIONS,
+    maxDocuments: data.SYNC_MAX_DOCUMENTS,
   }
 }

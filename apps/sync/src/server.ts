@@ -1,13 +1,13 @@
 import type { Duplex } from 'node:stream'
 
 import { Forbidden, type CloseEvent } from '@hocuspocus/common'
-import { Server, type Connection, type Document } from '@hocuspocus/server'
+import { Server, type Connection, type Document, type Extension } from '@hocuspocus/server'
 import { TiptapTransformer } from '@hocuspocus/transformer'
 import { COLLAB_FIELD, createEditorExtensions, createEmptyDoc } from '@collab/editor-schema'
 import type { JWTVerifyGetKey } from 'jose'
 import * as Y from 'yjs'
 
-import { clientAddress, isAllowedOrigin } from './auth/request.js'
+import { clientAddress, documentIdInPath, isAllowedOrigin } from './auth/request.js'
 import { canWriteContent, TicketError, verifyTicket } from './auth/ticket.js'
 import type { Config } from './config.js'
 import { notifyCommentsChanged, type CommentEvents } from './comments.js'
@@ -16,6 +16,7 @@ import type { ConnectionContext } from './context.js'
 import type { DocumentStore } from './db/document-store.js'
 import type { Queryable } from './db/version-store.js'
 import { isDocumentId } from './document-id.js'
+import type { FanoutState } from './fanout.js'
 import { handleHttp, type HealthState } from './health.js'
 import { RateLimiter, TokenBucket } from './limits.js'
 import type { Logger } from './logger.js'
@@ -53,6 +54,11 @@ export interface SyncAppOptions {
   permissionEvents: PermissionEvents
   /** Where "the comments on a document changed" messages come from. In production: Redis. */
   commentEvents: CommentEvents
+  /**
+   * Keeps a document in step across nodes (ADR 0015). Absent for a single node, where there is nothing
+   * to keep in step with.
+   */
+  fanout?: { extension: Extension; state: FanoutState }
   /** Overridable so tests can control time. */
   clock?: () => number
   /** How often connections past their deadline are closed. */
@@ -124,16 +130,20 @@ export function createSyncApp({
   ticketKeys,
   permissionEvents,
   commentEvents,
+  fanout,
   clock = Date.now,
   sweepIntervalMs = 5_000,
 }: SyncAppOptions): SyncApp {
   const health: HealthState = { draining: false }
+  /** WebSockets open right now, including ones still authenticating. Drives SYNC_MAX_CONNECTIONS. */
+  let openSockets = 0
   const allowedOrigins = new Set(config.allowedOrigins)
   const upgradeLimiter = new RateLimiter(config.upgradeLimitPerMinute, 60_000, clock)
   const versionService = createVersionService({
     db: versionDb,
     logger,
     namedMax: config.versions.namedMax,
+    stateFormat: config.stateFormat,
     clock,
   })
   let timers: NodeJS.Timeout[] = []
@@ -175,9 +185,23 @@ export function createSyncApp({
     debounce: config.storeDebounceMs,
     maxDebounce: config.storeMaxDebounceMs,
     websocketOptions: { maxPayload: config.maxPayloadBytes },
+    extensions: fanout === undefined ? [] : [fanout.extension],
 
     async onRequest({ request, response }) {
-      await handleHttp(request, response, { state: health, checkDatabase: checkDatabaseLogged })
+      await handleHttp(request, response, {
+        state: health,
+        checkDatabase: checkDatabaseLogged,
+        status: (documentId) => ({
+          node: config.name,
+          draining: health.draining,
+          documents: server.hocuspocus.getDocumentsCount(),
+          connections: server.hocuspocus.getConnectionsCount(),
+          openSockets,
+          limits: { connections: config.maxConnections, documents: config.maxDocuments },
+          fanout: fanout === undefined ? 'off' : fanout.state.link,
+          ...(documentId === undefined ? {} : { loaded: server.hocuspocus.documents.has(documentId) }),
+        }),
+      })
       return stopHookChain()
     },
 
@@ -187,6 +211,22 @@ export function createSyncApp({
      */
     onUpgrade({ request, socket }) {
       const address = clientAddress(request, config.trustedProxyCount)
+
+      // A node that is shutting down takes nobody new. Its readiness check already says so, but the router
+      // has no health checks of its own, so the refusal has to come from here; the router then tries the
+      // next node for this one connection (proxy_next_upstream http_503), and the person lands on it at once.
+      if (health.draining) {
+        refuseUpgrade(socket as Duplex, 503, 'Service Unavailable', { 'Retry-After': '1' })
+        return stopHookChain()
+      }
+
+      // Load shedding comes first, before any per-person work: a node at its limit has no spare effort.
+      if (openSockets >= config.maxConnections) {
+        logger.warn({ openSockets }, 'upgrade refused: this node has its maximum number of connections')
+        refuseUpgrade(socket as Duplex, 503, 'Service Unavailable', { 'Retry-After': '5' })
+        return stopHookChain()
+      }
+
       const hit = upgradeLimiter.hit(address)
       if (!hit.allowed) {
         logger.warn({ address }, 'upgrade refused: too many connection attempts')
@@ -205,14 +245,35 @@ export function createSyncApp({
         return stopHookChain()
       }
       logger.debug({ address }, 'upgrade accepted')
+      // Count it until it closes, however far it got: a socket that never finishes authenticating still
+      // costs a file descriptor and some memory, so it counts toward the limit too.
+      openSockets += 1
+      ;(socket as Duplex).once('close', () => {
+        openSockets -= 1
+      })
       return Promise.resolve()
     },
 
-    async onAuthenticate({ documentName, token, connectionConfig }) {
+    async onAuthenticate({ documentName, token, connectionConfig, request }) {
       logger.debug({ documentName: clip(documentName), hasToken: token !== '' }, 'authenticating connection')
       // The name becomes a database key, so it must be a canonical UUID.
       if (!isDocumentId(documentName)) {
         logger.warn({ documentName: clip(documentName) }, 'connection rejected: invalid document id')
+        throw new ConnectionRejected(Forbidden)
+      }
+
+      // Behind the router the URL path is "/<id>" and decides WHICH NODE this connection reaches. It must
+      // name the document being opened, or a socket routed to one document's node could be used to open
+      // another document there. (When routing is not required, a path that says nothing is fine.)
+      const path = documentIdInPath(request.url)
+      const pathRefused =
+        path.kind === 'invalid' ||
+        (path.kind === 'none' ? config.requireDocumentPath : path.id !== documentName)
+      if (pathRefused) {
+        logger.warn(
+          { documentName, path: path.kind === 'document' ? clip(path.id) : path.kind },
+          'connection rejected: the URL path does not name the document',
+        )
         throw new ConnectionRejected(Forbidden)
       }
 
@@ -240,6 +301,24 @@ export function createSyncApp({
       // The role in the (signed) ticket is the ONLY thing that decides write access. Hocuspocus
       // then drops every update from a read-only connection and answers "not applied".
       connectionConfig.readOnly = !canWriteContent(ticket.role)
+
+      // Load shedding: this node already holds as many documents as it was told to. Opening ANOTHER one is
+      // refused ("unavailable": the browser waits and tries again); joining one that is already open here
+      // never is, so people already working are not turned away by a busy node.
+      if (!server.hocuspocus.documents.has(documentName) && server.hocuspocus.getDocumentsCount() >= config.maxDocuments) {
+        logger.warn({ documentName, documents: server.hocuspocus.getDocumentsCount() }, 'connection refused: this node holds its maximum number of documents')
+        throw new ConnectionRejected(UNAVAILABLE)
+      }
+
+      // Without its link to the other nodes, this node cannot tell whether a document it does not hold is open
+      // on another one right now. Say "unavailable, try again" at once rather than load it and hope: how the
+      // Redis client behaves when Redis cannot be reached varies (it fails quickly when the connection is
+      // reset, and left a connection hanging for 30+ seconds when Redis' address stopped answering), and a
+      // refusal should not depend on that. A document already open HERE keeps taking people (ADR 0015).
+      if (fanout?.state.link === 'down' && !server.hocuspocus.documents.has(documentName)) {
+        logger.warn({ documentName }, 'connection refused: this node has lost its Redis link and does not hold the document')
+        throw new ConnectionRejected(UNAVAILABLE)
+      }
       logger.debug(
         { documentName, userId: ticket.userId, role: ticket.role, readOnly: connectionConfig.readOnly },
         'connection authenticated',
@@ -253,6 +332,8 @@ export function createSyncApp({
         deadlineAt: newDeadline(),
         flood: {
           bucket: new TokenBucket(config.messageBurst, config.messageRatePerSecond, clock),
+          // The burst is one maximum-size message, so a big first sync always fits.
+          bytes: new TokenBucket(config.maxPayloadBytes, config.messageBytesPerSecond, clock),
           tripped: false,
         },
         presence: { id: pid, name: presenceName(ticket.userId, ticket.name, pid), color: undefined, warned: false },
@@ -316,13 +397,18 @@ export function createSyncApp({
       return versionService.handle({ connection, document, documentName, payload })
     },
 
-    // Per message. If a connection sends faster than a person (or an honest client) ever would,
-    // hang up. We close the socket instead of throwing: a throw makes Hocuspocus print a stack
-    // trace per violation, which would itself be a log-flooding tool.
-    beforeHandleMessage({ context, connection, documentName }) {
-      if (!context.flood.bucket.take() && !context.flood.tripped) {
+    // Per message. If a connection sends faster than a person (or an honest client) ever would, in
+    // messages OR in bytes, hang up. We close the socket instead of throwing: a throw makes Hocuspocus
+    // print a stack trace per violation, which would itself be a log-flooding tool.
+    beforeHandleMessage({ context, connection, documentName, update }) {
+      const withinMessageRate = context.flood.bucket.take()
+      const withinByteRate = context.flood.bytes.take(update.byteLength)
+      if ((!withinMessageRate || !withinByteRate) && !context.flood.tripped) {
         context.flood.tripped = true
-        logger.warn({ documentName, userId: context.user.id }, 'connection closed: message rate limit exceeded')
+        logger.warn(
+          { documentName, userId: context.user.id, limit: withinMessageRate ? 'bytes' : 'messages', bytes: update.byteLength },
+          'connection closed: message rate limit exceeded',
+        )
         connection.webSocket.close(CLOSE_TOO_MANY_MESSAGES.code, CLOSE_TOO_MANY_MESSAGES.reason)
       }
       return Promise.resolve()
