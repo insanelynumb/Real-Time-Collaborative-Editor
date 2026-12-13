@@ -26,7 +26,7 @@ ENV VITE_SYNC_URL=$VITE_SYNC_URL
 RUN pnpm --filter @collab/editor-schema run build && pnpm --filter @collab/web run build
 
 # ---- runtime: static files behind an unprivileged nginx -----------------------------
-FROM nginxinc/nginx-unprivileged:1.30-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.31-alpine AS runtime
 # nginx.conf.template is rendered at container start: the entrypoint substitutes the two variables
 # below (the filter stops it touching nginx's own $variables) and writes conf.d/default.conf.
 COPY apps/web/nginx.conf.template /etc/nginx/templates/default.conf.template
