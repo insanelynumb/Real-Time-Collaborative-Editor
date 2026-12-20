@@ -3,7 +3,7 @@
 #   docker build -f apps/web/Dockerfile .
 
 # ---- build: install, compile the shared package, bundle the app -----------------
-FROM node:24-slim AS build
+FROM node:25-slim AS build
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 WORKDIR /repo
