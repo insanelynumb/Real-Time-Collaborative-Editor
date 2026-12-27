@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- base: Python + uv ------------------------------------------------------
-FROM python:3.13-slim AS base
+FROM python:3.15-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \
